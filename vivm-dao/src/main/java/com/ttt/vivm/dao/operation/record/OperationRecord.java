@@ -14,6 +14,7 @@ public class OperationRecord {
   public String operationType;
   public String resourceType;
   public String resourceId;
+  public String commandSnapshot;
   public String status;
   public String step;
   public LocalDateTime createdAt;

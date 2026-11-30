@@ -324,6 +324,61 @@ class AdmissionConcurrencyIT {
         assertThat(admissions.tryAdmit(840, newOperation())).isFalse();
     }
 
+    @Test
+    void destroyAdmissionCapturesCurrentStartHolderAndKeepsTheEntireChain() {
+        seedTree(900);
+        bindVm(41, 902);
+        assertThat(acquire(902, 41, "earlier-start")).isTrue();
+        occupancy.releaseForVm(41, "earlier-start");
+        assertThat(acquire(902, 41, "current-start")).isTrue();
+        OperationE stop = newDestroyOperation();
+
+        assertThat(admissions.tryAdmitVmDestroy(41, stop)).contains("current-start");
+
+        assertThat(jdbc.queryForList("""
+                SELECT command_snapshot FROM operation_task WHERE id = ? AND pool_id = 900
+                  AND resource_id = '41' AND operation_type = 'DESTROY_VM'
+                """, String.class, stop.id())).containsExactly("current-start");
+        assertThat(rows(900)).containsExactly("900:READ", "901:READ", "902:WRITE");
+        OperationE second = newDestroyOperation();
+        assertThat(admissions.tryAdmitVmDestroy(41, second)).isEmpty();
+        assertThat(operations.findById(second.id())).isEmpty();
+        assertThat(jdbc.queryForList("SELECT operation_id FROM pool_admission WHERE pool_id = 900", String.class))
+                .containsExactly(stop.id());
+    }
+
+    @Test
+    void destroyCannotClaimAnotherVmsWriteOnTheSameImage() {
+        seedTree(910);
+        bindVm(42, 912);
+        bindVm(43, 912);
+        assertThat(acquire(912, 42, "running-vm")).isTrue();
+        OperationE rejected = newDestroyOperation();
+
+        assertThat(admissions.tryAdmitVmDestroy(43, rejected)).isEmpty();
+
+        assertThat(operations.findById(rejected.id())).isEmpty();
+        assertThat(admissions.tryAdmitVmDestroy(42, newDestroyOperation())).contains("running-vm");
+    }
+
+    @Test
+    void failedDestroyTaskInsertLeavesRunningVmOccupiedAndPoolAvailable() {
+        seedTree(920);
+        bindVm(44, 922);
+        assertThat(acquire(922, 44, "running-before-rollback")).isTrue();
+        OperationE duplicate = newDestroyOperation();
+        operations.create(duplicate);
+
+        assertThatThrownBy(() -> admissions.tryAdmitVmDestroy(44, duplicate)).isInstanceOf(DuplicateKeyException.class);
+
+        assertThat(rows(920)).containsExactly("920:READ", "921:READ", "922:WRITE");
+        assertThat(admissions.tryAdmitVmDestroy(44, newDestroyOperation())).contains("running-before-rollback");
+    }
+
+    private OperationE newDestroyOperation() {
+        return OperationE.start(UUID.randomUUID().toString(), 7, OperationType.DESTROY_VM, LocalDateTime.now());
+    }
+
     private void bindVm(int vmId, int imageId) {
         jdbc.update("INSERT INTO vm (vm_id, vm_name, vm_status, vm_type) VALUES (?, ?, 0, 0)", vmId, "vm-" + vmId);
         jdbc.update("INSERT INTO img_vm (vm_id, img_id) VALUES (?, ?)", vmId, imageId);

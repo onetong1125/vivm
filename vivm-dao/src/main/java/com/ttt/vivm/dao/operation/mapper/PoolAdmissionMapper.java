@@ -7,7 +7,7 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
 public interface PoolAdmissionMapper {
-    record VmStartTarget(int imageId, int poolId) {}
+    record VmTarget(int imageId, int poolId) {}
 
     @Select("""
             SELECT iv.img_id AS imageId, p.id AS poolId
@@ -17,7 +17,14 @@ public interface PoolAdmissionMapper {
             WHERE iv.vm_id = #{vmId}
             FOR UPDATE
             """)
-    VmStartTarget lockVmStartTarget(@Param("vmId") int vmId);
+    VmTarget lockVmTarget(@Param("vmId") int vmId);
+
+    @Select("""
+            SELECT holder_id FROM image_occupancy
+            WHERE image_id = #{imageId} AND vm_id = #{vmId} AND mode = 'WRITE'
+            FOR UPDATE
+            """)
+    String findWriteHolder(@Param("imageId") int imageId, @Param("vmId") int vmId);
 
     @Select("SELECT id FROM pool WHERE id = #{poolId} FOR UPDATE")
     int lockPool(@Param("poolId") int poolId);
