@@ -118,9 +118,9 @@ public class FakeExternalEnvironment implements ImageStorageGateway, Virtualizat
     }
 
     @Override
-    public VirtualMachineRuntime forceStopVm(String vmName) {
+    public boolean forceStopVm(String vmName) {
         return execute(FakeExternalOperation.FORCE_STOP_VM,
-                () -> replaceVmState(FakeExternalOperation.FORCE_STOP_VM, vmName, false));
+                () -> !replaceVmState(FakeExternalOperation.FORCE_STOP_VM, vmName, false).running());
     }
 
     @Override

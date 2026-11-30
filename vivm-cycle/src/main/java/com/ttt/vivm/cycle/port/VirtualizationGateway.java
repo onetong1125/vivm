@@ -8,7 +8,8 @@ public interface VirtualizationGateway {
 
     VirtualMachineRuntime startVm(String vmName);
 
-    VirtualMachineRuntime forceStopVm(String vmName);
+    /** Returns true only when the VM is confirmed inactive. */
+    boolean forceStopVm(String vmName);
 
     VirtualMachineRuntime restartVm(String vmName);
 

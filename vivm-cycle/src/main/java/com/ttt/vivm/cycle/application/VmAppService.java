@@ -7,10 +7,18 @@ public interface VmAppService {
     /** Empty means admission was refused and no operation was created. */
     Optional<OperationE> startVm(int actorId, String vmName);
 
-    class StartFailure extends RuntimeException {
+    Optional<OperationE> destroyVm(int actorId, String vmName);
+
+    class StartFailure extends VmOperationFailure {
+        public StartFailure(OperationE operation, RuntimeException cause) {
+            super(operation, cause);
+        }
+    }
+
+    class VmOperationFailure extends RuntimeException {
         private final OperationE operation;
 
-        public StartFailure(OperationE operation, RuntimeException cause) {
+        public VmOperationFailure(OperationE operation, RuntimeException cause) {
             super(cause.getMessage(), cause);
             this.operation = operation;
         }

@@ -61,11 +61,11 @@ final class LibvirtVirtualizationAdapter implements VirtualizationGateway {
     }
 
     @Override
-    public VirtualMachineRuntime forceStopVm(String vmName) {
+    public boolean forceStopVm(String vmName) {
         Domain domain = lookup("FORCE_STOP_VM", vmName);
         try {
             domain.destroy();
-            return runtime(domain);
+            return domain.isActive() == 0;
         } catch (LibvirtException error) {
             throw unknown("FORCE_STOP_VM", error);
         }

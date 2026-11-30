@@ -21,6 +21,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DuplicateKeyException;
@@ -373,6 +375,102 @@ class AdmissionConcurrencyIT {
 
         assertThat(rows(920)).containsExactly("920:READ", "921:READ", "922:WRITE");
         assertThat(admissions.tryAdmitVmDestroy(44, newDestroyOperation())).contains("running-before-rollback");
+    }
+
+    @Test
+    void confirmedDestroyReleasesOnlyItsStartAndAllowsTheVmToStartAgain() {
+        seedTree(930);
+        bindVm(45, 932);
+        bindVm(46, 933);
+        startRunningVm(45);
+        startRunningVm(46);
+        when(gateway.forceStopVm("vm-45")).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            assertThat(rows(930)).hasSize(6);
+            return true;
+        });
+
+        OperationE stopped = vmAppService.destroyVm(7, "vm-45").orElseThrow();
+
+        assertThat(operations.findById(stopped.id()).orElseThrow().status()).isEqualTo(OperationStatus.SUCCEEDED);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vm WHERE vm_id=45 AND vm_status=0 AND vm_vnc IS NULL",
+                Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT status FROM img WHERE img_id=932", Integer.class)).isOne();
+        assertThat(rows(930)).containsExactly("930:READ", "931:READ", "933:WRITE");
+        assertThat(vmAppService.startVm(7, "vm-45")).isPresent();
+    }
+
+    @Test
+    void destroyWithoutWriteHolderDoesNotCallGateway() {
+        seedTree(940);
+        bindVm(47, 942);
+        assertThat(vmAppService.destroyVm(7, "vm-47")).isEmpty();
+        verifyNoInteractions(gateway);
+    }
+
+    @Test
+    void rejectedRemoteDestroyReleasesTheStopReservationButKeepsTheRunningVm() {
+        seedTree(950);
+        bindVm(48, 952);
+        startRunningVm(48);
+        when(gateway.forceStopVm("vm-48")).thenThrow(new ExternalOperationException(
+                "FORCE_STOP_VM", ExternalOperationException.Outcome.FAILED, "stop rejected"));
+
+        assertThatThrownBy(() -> vmAppService.destroyVm(7, "vm-48")).isInstanceOfSatisfying(
+                VmAppService.VmOperationFailure.class, error -> assertThat(operations.findById(error.operation().id())
+                        .orElseThrow().status()).isEqualTo(OperationStatus.FAILED));
+        assertThat(rows(950)).hasSize(3);
+        assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=48", Integer.class)).isOne();
+        assertThat(admissions.tryAdmit(950, newOperation())).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void unconfirmedStopKeepsPoolAndChainForReview(boolean lostResponse) {
+        int root = lostResponse ? 960 : 970;
+        int vm = lostResponse ? 49 : 50;
+        String name = "vm-" + vm;
+        seedTree(root);
+        bindVm(vm, root + 2);
+        startRunningVm(vm);
+        if (lostResponse) {
+            when(gateway.forceStopVm(name)).thenThrow(new ExternalOperationException(
+                    "FORCE_STOP_VM", ExternalOperationException.Outcome.UNKNOWN, "stop response lost"));
+        } else {
+            when(gateway.forceStopVm(name)).thenReturn(false);
+        }
+
+        assertThatThrownBy(() -> vmAppService.destroyVm(7, name)).isInstanceOfSatisfying(
+                VmAppService.VmOperationFailure.class, error -> assertThat(operations.findById(error.operation().id())
+                        .orElseThrow().status()).isEqualTo(OperationStatus.REQUIRES_REVIEW));
+        assertThat(rows(root)).hasSize(3);
+        assertThat(admissions.tryAdmit(root, newOperation())).isFalse();
+    }
+
+    @Test
+    void confirmationForOldHolderCannotMarkNewRunStopped() {
+        seedTree(980);
+        bindVm(51, 982);
+        startRunningVm(51);
+        when(gateway.forceStopVm("vm-51")).thenAnswer(call -> {
+            jdbc.update("UPDATE image_occupancy SET holder_id = 'new-start' WHERE vm_id = 51");
+            return true;
+        });
+
+        assertThatThrownBy(() -> vmAppService.destroyVm(7, "vm-51")).isInstanceOfSatisfying(
+                VmAppService.VmOperationFailure.class, error -> assertThat(operations.findById(error.operation().id())
+                        .orElseThrow().status()).isEqualTo(OperationStatus.REQUIRES_REVIEW));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM image_occupancy WHERE holder_id='new-start' AND vm_id=51",
+                Integer.class)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=51", Integer.class)).isOne();
+        assertThat(admissions.tryAdmit(980, newOperation())).isFalse();
+    }
+
+    private void startRunningVm(int vmId) {
+        String name = "vm-" + vmId;
+        when(gateway.startVm(name)).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
+                true, 0, null, "localhost:5901", name));
+        assertThat(vmAppService.startVm(7, name)).isPresent();
     }
 
     private OperationE newDestroyOperation() {

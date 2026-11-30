@@ -1,5 +1,6 @@
 package com.ttt.vivm.service;
 
+import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.cycle.port.VirtualizationGateway;
 import com.ttt.vivm.model.*;
 import com.ttt.vivm.repository.ImgRepository;
@@ -162,13 +163,16 @@ public class VmService {
 
     // 强制关闭虚拟机
     public String destroyVm(String vmName) {
-        VirtualizationGateway.VirtualMachineRuntime runtime = virtualizationGateway.forceStopVm(vmName);
+        if (!virtualizationGateway.forceStopVm(vmName)) {
+            throw new ExternalOperationException("FORCE_STOP_VM", ExternalOperationException.Outcome.UNKNOWN,
+                    "VM is still active after forced stop: " + vmName);
+        }
         // 同步数据库中的虚拟机状态
         Optional<Vm> vmOptional = vmRepository.findByVmName(vmName);
 
         if (vmOptional.isPresent()) {
             Vm vm = vmOptional.get();
-            vm.setVmStatus(runtime.running() ? Vm.RUNNING_STATUS : Vm.STOPPED_STATUS);
+            vm.setVmStatus(Vm.STOPPED_STATUS);
             vmRepository.save(vm);   // 保存到数据库
             // 对虚拟机对应的虚拟镜像解锁
             int imgId = vm.getImgVm().getImg().getImgId();
