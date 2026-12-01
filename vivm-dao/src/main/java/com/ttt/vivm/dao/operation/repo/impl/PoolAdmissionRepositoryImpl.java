@@ -1,11 +1,13 @@
 package com.ttt.vivm.dao.operation.repo.impl;
 
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
 import com.ttt.vivm.dao.operation.assembler.OperationAssembler;
 import com.ttt.vivm.dao.operation.mapper.OperationMapper;
 import com.ttt.vivm.dao.operation.mapper.PoolAdmissionMapper;
+import com.ttt.vivm.dao.operation.mapper.VmPermissionMapper;
 import com.ttt.vivm.dao.operation.record.OperationRecord;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -16,12 +18,14 @@ import org.springframework.transaction.annotation.Transactional;
 @Repository
 public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     private final PoolAdmissionMapper admissions;
+    private final VmPermissionMapper permissions;
     private final OperationMapper operations;
     private final ImageOccupancyRepository occupancy;
 
-    public PoolAdmissionRepositoryImpl(PoolAdmissionMapper admissions, OperationMapper operations,
-                                       ImageOccupancyRepository occupancy) {
+    public PoolAdmissionRepositoryImpl(PoolAdmissionMapper admissions, VmPermissionMapper permissions,
+                                       OperationMapper operations, ImageOccupancyRepository occupancy) {
         this.admissions = admissions;
+        this.permissions = permissions;
         this.operations = operations;
         this.occupancy = occupancy;
     }
@@ -41,7 +45,7 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     @Override
     @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
     public boolean tryAdmitVmStart(int vmId, OperationE operation) {
-        PoolAdmissionMapper.VmTarget target = lockVmTarget(vmId);
+        PoolAdmissionMapper.VmTarget target = lockAuthorizedVmTarget(vmId, operation.actorId(), OperationType.START_VM);
         if (admissions.findActiveOperation(target.poolId()) != null) {
             return false;
         }
@@ -55,7 +59,7 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     @Override
     @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
     public Optional<String> tryAdmitVmDestroy(int vmId, OperationE operation) {
-        PoolAdmissionMapper.VmTarget target = lockVmTarget(vmId);
+        PoolAdmissionMapper.VmTarget target = lockAuthorizedVmTarget(vmId, operation.actorId(), OperationType.DESTROY_VM);
         if (admissions.findActiveOperation(target.poolId()) != null) {
             return Optional.empty();
         }
@@ -68,10 +72,10 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
         return Optional.of(holder);
     }
 
-    private PoolAdmissionMapper.VmTarget lockVmTarget(int vmId) {
+    private PoolAdmissionMapper.VmTarget lockAuthorizedVmTarget(int vmId, int actorId, OperationType requiredPermission) {
         PoolAdmissionMapper.VmTarget target = admissions.lockVmTarget(vmId);
-        if (target == null) {
-            throw new NoSuchElementException("Missing image or pool binding for VM " + vmId);
+        if (target == null || !permissions.canOperateVm(actorId, vmId, target.poolId(), requiredPermission)) {
+            throw new NoSuchElementException("VM unavailable");
         }
         return target;
     }

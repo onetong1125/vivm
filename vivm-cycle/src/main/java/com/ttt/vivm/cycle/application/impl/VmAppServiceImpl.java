@@ -74,7 +74,7 @@ public class VmAppServiceImpl implements VmAppService {
     }
 
     private int findVmId(String vmName) {
-        return vms.findVmId(vmName).orElseThrow(() -> new NoSuchElementException("Unknown VM " + vmName));
+        return vms.findVmId(vmName).orElseThrow(() -> new NoSuchElementException("VM unavailable"));
     }
 
     private OperationE newTask(int actorId, OperationType type) {

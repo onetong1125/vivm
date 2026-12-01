@@ -13,6 +13,7 @@ import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
 import com.ttt.vivm.support.MySqlIntegrationSupport;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -20,6 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -56,6 +58,16 @@ class AdmissionConcurrencyIT {
         registry.add("spring.datasource.username", CONFIG::username);
         registry.add("spring.datasource.password", CONFIG::password);
         registry.add("spring.datasource.driver-class-name", () -> "com.mysql.cj.jdbc.Driver");
+    }
+
+    @BeforeAll
+    static void createActors(@Autowired JdbcTemplate jdbc) {
+        jdbc.update("""
+                INSERT INTO `user` (user_id, user_name, user_pwd, role, oss_space, email, balance) VALUES
+                    (7, 'owner', 'unused', 0, 0, 'owner@example.com', 0),
+                    (8, 'operator', 'unused', 0, 0, 'operator@example.com', 0),
+                    (9, 'admin', 'unused', 1, 0, 'admin@example.com', 0)
+                """);
     }
 
     @AfterAll
@@ -473,6 +485,62 @@ class AdmissionConcurrencyIT {
         assertThat(vmAppService.startVm(7, name)).isPresent();
     }
 
+    @Test
+    void roleOrGrantInAnotherPoolCannotAuthorizeTheVm() {
+        seedTree(1000);
+        bindVm(61, 1002);
+        jdbc.update("INSERT INTO pool (id) VALUES (1001)");
+        jdbc.update("INSERT INTO pool_permission (pool_id, user_id, permission) VALUES (1001, 8, 'START_VM')");
+
+        for (int actor : List.of(8, 9)) {
+            assertThatThrownBy(() -> vmAppService.startVm(actor, "vm-61"))
+                    .isInstanceOf(NoSuchElementException.class).hasMessage("VM unavailable");
+            assertThatThrownBy(() -> vmAppService.destroyVm(actor, "vm-61"))
+                    .isInstanceOf(NoSuchElementException.class).hasMessage("VM unavailable");
+        }
+        assertThatThrownBy(() -> vmAppService.startVm(8, "absent"))
+                .isInstanceOf(NoSuchElementException.class).hasMessage("VM unavailable");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM operation_task WHERE pool_id=1000", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM pool_admission WHERE pool_id=1000", Integer.class)).isZero();
+        assertThat(rows(1000)).isEmpty();
+        verifyNoInteractions(gateway);
+    }
+
+    @Test
+    void poolOperatorNeedsTheGrantForEachSpecificAction() {
+        seedTree(1010);
+        bindVm(62, 1012);
+        jdbc.update("INSERT INTO pool_permission (pool_id, user_id, permission) VALUES (1010, 8, 'START_VM')");
+        when(gateway.startVm("vm-62")).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
+                true, 0, null, "localhost:5901", "vm-62"));
+        OperationE start = vmAppService.startVm(8, "vm-62").orElseThrow();
+        assertThat(operations.findByIdAndActorId(start.id(), 8)).isPresent();
+
+        assertThatThrownBy(() -> vmAppService.destroyVm(8, "vm-62")).isInstanceOf(NoSuchElementException.class);
+        assertThat(rows(1010)).hasSize(3);
+        jdbc.update("UPDATE pool_permission SET permission='DESTROY_VM' WHERE pool_id=1010 AND user_id=8");
+        when(gateway.forceStopVm("vm-62")).thenReturn(true);
+        assertThat(vmAppService.destroyVm(8, "vm-62")).isPresent();
+        assertThat(rows(1010)).isEmpty();
+        assertThatThrownBy(() -> vmAppService.startVm(8, "vm-62")).isInstanceOf(NoSuchElementException.class);
+    }
+
+    @Test
+    void inactiveActorCannotUseOwnershipOrPoolGrant() {
+        seedTree(1020);
+        bindVm(63, 1022);
+        jdbc.update("""
+                INSERT INTO `user` (user_id, user_name, user_pwd, role, oss_space, email, balance, account_status)
+                VALUES (10, 'inactive', 'unused', 0, 0, 'inactive@example.com', 0, 'DISABLED')
+                """);
+        jdbc.update("UPDATE user_vm SET user_id=10 WHERE vm_id=63");
+        jdbc.update("INSERT INTO pool_permission (pool_id, user_id, permission) VALUES (1020, 10, 'DESTROY_VM')");
+
+        assertThatThrownBy(() -> vmAppService.startVm(10, "vm-63")).isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> vmAppService.destroyVm(10, "vm-63")).isInstanceOf(NoSuchElementException.class);
+        verifyNoInteractions(gateway);
+    }
+
     private OperationE newDestroyOperation() {
         return OperationE.start(UUID.randomUUID().toString(), 7, OperationType.DESTROY_VM, LocalDateTime.now());
     }
@@ -480,6 +548,7 @@ class AdmissionConcurrencyIT {
     private void bindVm(int vmId, int imageId) {
         jdbc.update("INSERT INTO vm (vm_id, vm_name, vm_status, vm_type) VALUES (?, ?, 0, 0)", vmId, "vm-" + vmId);
         jdbc.update("INSERT INTO img_vm (vm_id, img_id) VALUES (?, ?)", vmId, imageId);
+        jdbc.update("INSERT INTO user_vm (user_id, vm_id) VALUES (7, ?)", vmId);
     }
 
     private OperationE newOperation() {
