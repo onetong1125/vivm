@@ -133,26 +133,6 @@ public class VmService {
     }
 
     // --------------------------------操作虚拟机-----------------------------------
-    // 启动虚拟机
-    public String startVm(String vmName) {
-        VirtualizationGateway.VirtualMachineRuntime runtime = virtualizationGateway.startVm(vmName);
-
-        // 同步数据库中的虚拟机状态
-        Optional<Vm> vmOptional = vmRepository.findByVmName(vmName);
-
-        if (vmOptional.isPresent()) {
-            Vm vm = vmOptional.get();
-            vm.setVmStatus(runtime.running() ? Vm.RUNNING_STATUS : Vm.STOPPED_STATUS);
-            vm.setVmVnc(runtime.vncEndpoint());
-            vmRepository.save(vm);   // 保存到数据库
-            // 对虚拟机对应的虚拟镜像上锁
-            int imgId = vm.getImgVm().getImg().getImgId();
-            imageService.lockImageById(imgId);
-            return "VM " + vmName + " started";
-        }
-        return "VM " + vmName + " started but doesn't exist in database.";
-
-    }
     // 关闭虚拟机
     public String shutdownVm(String vmName) {
 //        Domain domain = libvirtConnector.getConnection().domainLookupByName(vmName);

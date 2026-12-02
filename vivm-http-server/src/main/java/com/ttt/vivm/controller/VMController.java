@@ -1,5 +1,6 @@
 package com.ttt.vivm.controller;
 
+import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.dto.VmDetailsDTO;
 import com.ttt.vivm.model.Img;
@@ -8,7 +9,6 @@ import com.ttt.vivm.model.Vm;
 import com.ttt.vivm.service.ImageService;
 import com.ttt.vivm.service.VmService;
 import com.ttt.vivm.dto.VmDTO;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
@@ -16,16 +16,22 @@ import org.springframework.web.bind.annotation.*;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/vms")
 public class VMController {
-    @Autowired
-    private VmService vmService;
-    @Autowired
-    private ImageService imageService;
+    private final VmAppService vmAppService;
+    private final VmService vmService;
+    private final ImageService imageService;
+
+    public VMController(VmAppService vmAppService, VmService vmService, ImageService imageService) {
+        this.vmAppService = vmAppService;
+        this.vmService = vmService;
+        this.imageService = imageService;
+    }
 
     // --------------------------------创建虚拟机-----------------------------------
     /**
@@ -151,15 +157,20 @@ public class VMController {
      * @return
      */
     @PostMapping("/{vmName}/start")
-    public ResponseEntity<?> startVm(@PathVariable String vmName) {
+    public ResponseEntity<?> startVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
         try {
-            String result = vmService.startVm(vmName);
-            Map<String, String> response = new HashMap<>();
-            response.put("status", "success");
-            response.put("message", result);
-            return ResponseEntity.ok(response);
-        } catch (ExternalOperationException e) {
-            return handleExternalOperationError(e);
+            if (vmAppService.startVm(actor.getUserId(), vmName).isEmpty()) {
+                return ResponseEntity.status(409).body(Map.of("status", "error", "message", "VM start conflict"));
+            }
+            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " started"));
+        } catch (NoSuchElementException e) {
+            return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
+        } catch (VmAppService.StartFailure e) {
+            if (e.getCause() instanceof ExternalOperationException external) {
+                return handleExternalOperationError(external);
+            }
+            return ResponseEntity.status(500).body(Map.of("status", "error", "outcome", "UNKNOWN",
+                    "message", "VM start requires review"));
         }
     }
 

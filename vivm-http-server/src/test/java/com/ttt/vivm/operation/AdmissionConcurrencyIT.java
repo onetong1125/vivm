@@ -10,6 +10,7 @@ import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
+import com.ttt.vivm.model.User;
 import com.ttt.vivm.support.MySqlIntegrationSupport;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -26,7 +27,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -36,12 +39,20 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest
+@AutoConfigureMockMvc
 @ActiveProfiles("test")
 class AdmissionConcurrencyIT {
     private static final String DATABASE = "vivm_r4_admission_it_"
@@ -77,6 +88,7 @@ class AdmissionConcurrencyIT {
 
     @Autowired private ImageOccupancyRepository occupancy;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private MockMvc mvc;
     @Autowired private VmAppService vmAppService;
     @MockitoBean private FakeExternalEnvironment gateway;
     @Autowired private PoolAdmissionRepository admissions;
@@ -543,6 +555,46 @@ class AdmissionConcurrencyIT {
 
     private OperationE newDestroyOperation() {
         return OperationE.start(UUID.randomUUID().toString(), 7, OperationType.DESTROY_VM, LocalDateTime.now());
+    }
+
+    @Test
+    void httpStartAllowsOnlyOneVmOnTheSameWritableImage() throws Exception {
+        seedTree(1100);
+        bindVm(71, 1102);
+        bindVm(72, 1102);
+        User owner = new User();
+        owner.setUserId(7);
+        owner.setRole(0);
+        when(gateway.startVm("vm-71")).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
+                true, 0, null, "localhost:5901", "vm-71"));
+
+        mvc.perform(post("/api/vms/vm-71/start").with(user(owner)).with(csrf()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"))
+                .andExpect(jsonPath("$.message").value("VM vm-71 started"));
+        mvc.perform(post("/api/vms/vm-72/start").with(user(owner)).with(csrf()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value("error"));
+
+        verify(gateway).startVm("vm-71");
+        verify(gateway, never()).startVm("vm-72");
+        assertThat(rows(1100)).containsExactly("1100:READ", "1101:READ", "1102:WRITE");
+    }
+
+    @Test
+    void httpStartHidesUnavailableVmEvenWhenCallerSuppliesOwnerId() throws Exception {
+        seedTree(1110);
+        bindVm(73, 1112);
+        User other = new User();
+        other.setUserId(8);
+        other.setRole(0);
+        for (String name : List.of("vm-73", "missing")) {
+            mvc.perform(post("/api/vms/{name}/start", name).with(user(other)).with(csrf()).param("actorId", "7"))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.message").value("VM unavailable"));
+        }
+        verifyNoInteractions(gateway);
+        assertThat(rows(1110)).isEmpty();
     }
 
     private void bindVm(int vmId, int imageId) {
