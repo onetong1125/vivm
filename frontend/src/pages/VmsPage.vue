@@ -78,7 +78,12 @@ async function command(path, data, method = 'POST') {
         <td>{{ vm.vmId }}</td><td>{{ vm.vmName }}</td><td>{{ vm.vmType }}</td>
         <td>{{ vm.vmStatus === 1 ? '运行中' : '已关闭' }}</td>
         <td>{{ Math.round(vm.vmSize / 1024 / 1024 / 1024) }} GB</td><td>{{ vm.vmCreateTime }}</td>
-        <td class="actions"><button @click="operate(vm.vmName, 'start')">启动</button><button @click="operate(vm.vmName, 'shutdown')">关闭</button><button @click="operate(vm.vmName, 'restart')">重启</button><button class="danger" @click="remove(vm.vmName)">删除</button></td>
+        <td class="actions">
+          <button @click="operate(vm.vmName, 'start')">启动</button>
+          <button class="danger" @click="operate(vm.vmName, 'destroy')">强制断电</button>
+          <button @click="operate(vm.vmName, 'restart')">重启</button>
+          <button class="danger" @click="remove(vm.vmName)">删除</button>
+        </td>
       </tr>
     </tbody>
   </table>

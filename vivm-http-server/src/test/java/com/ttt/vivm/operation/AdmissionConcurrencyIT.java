@@ -562,9 +562,7 @@ class AdmissionConcurrencyIT {
         seedTree(1100);
         bindVm(71, 1102);
         bindVm(72, 1102);
-        User owner = new User();
-        owner.setUserId(7);
-        owner.setRole(0);
+        User owner = actor(7);
         when(gateway.startVm("vm-71")).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
                 true, 0, null, "localhost:5901", "vm-71"));
 
@@ -585,9 +583,7 @@ class AdmissionConcurrencyIT {
     void httpStartHidesUnavailableVmEvenWhenCallerSuppliesOwnerId() throws Exception {
         seedTree(1110);
         bindVm(73, 1112);
-        User other = new User();
-        other.setUserId(8);
-        other.setRole(0);
+        User other = actor(8);
         for (String name : List.of("vm-73", "missing")) {
             mvc.perform(post("/api/vms/{name}/start", name).with(user(other)).with(csrf()).param("actorId", "7"))
                     .andExpect(status().isNotFound())
@@ -595,6 +591,64 @@ class AdmissionConcurrencyIT {
         }
         verifyNoInteractions(gateway);
         assertThat(rows(1110)).isEmpty();
+    }
+
+    @Test
+    void httpConfirmedDestroyReleasesTheChainAndAllowsAnotherStart() throws Exception {
+        seedTree(1120);
+        bindVm(74, 1122);
+        User owner = actor(7);
+        when(gateway.startVm("vm-74")).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
+                true, 0, null, "localhost:5901", "vm-74"));
+        when(gateway.forceStopVm("vm-74")).thenReturn(true);
+
+        mvc.perform(post("/api/vms/vm-74/start").with(user(owner)).with(csrf())).andExpect(status().isOk());
+        mvc.perform(post("/api/vms/vm-74/destroy").with(user(owner)).with(csrf()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("success"));
+        assertThat(rows(1120)).isEmpty();
+
+        mvc.perform(post("/api/vms/vm-74/start").with(user(owner)).with(csrf())).andExpect(status().isOk());
+        assertThat(rows(1120)).containsExactly("1120:READ", "1121:READ", "1122:WRITE");
+    }
+
+    @Test
+    void neitherUnprivilegedDestroyNorLegacyShutdownCanForceStop() throws Exception {
+        seedTree(1130);
+        bindVm(75, 1132);
+        startRunningVm(75);
+
+        mvc.perform(post("/api/vms/vm-75/destroy").with(user(actor(8))).with(csrf()).param("actorId", "7"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("VM unavailable"));
+        mvc.perform(post("/api/vms/vm-75/shutdown").with(user(actor(7))).with(csrf()))
+                .andExpect(status().isNotFound());
+
+        verify(gateway, never()).forceStopVm("vm-75");
+        assertThat(rows(1130)).hasSize(3);
+    }
+
+    @Test
+    void httpUnconfirmedDestroyReportsUnknownAndBlocksAnotherStart() throws Exception {
+        seedTree(1140);
+        bindVm(76, 1142);
+        startRunningVm(76);
+        when(gateway.forceStopVm("vm-76")).thenReturn(false);
+        User owner = actor(7);
+
+        mvc.perform(post("/api/vms/vm-76/destroy").with(user(owner)).with(csrf()))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.outcome").value("UNKNOWN"));
+        assertThat(rows(1140)).containsExactly("1140:READ", "1141:READ", "1142:WRITE");
+        mvc.perform(post("/api/vms/vm-76/start").with(user(owner)).with(csrf())).andExpect(status().isConflict());
+        verify(gateway).startVm("vm-76");
+    }
+
+    private User actor(int id) {
+        User user = new User();
+        user.setUserId(id);
+        user.setRole(0);
+        return user;
     }
 
     private void bindVm(int vmId, int imageId) {

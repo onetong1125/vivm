@@ -166,29 +166,21 @@ public class VMController {
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
         } catch (VmAppService.StartFailure e) {
-            if (e.getCause() instanceof ExternalOperationException external) {
-                return handleExternalOperationError(external);
-            }
-            return ResponseEntity.status(500).body(Map.of("status", "error", "outcome", "UNKNOWN",
-                    "message", "VM start requires review"));
+            return handleVmOperationFailure(e, "VM start requires review");
         }
     }
 
-    /**
-     * 关闭虚拟机
-     * @param vmName 虚拟机名称
-     * @return
-     */
-    @PostMapping("/{vmName}/shutdown")
-    public ResponseEntity<?> shutdownVm(@PathVariable String vmName) {
+    @PostMapping("/{vmName}/destroy")
+    public ResponseEntity<?> destroyVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
         try {
-            String result = vmService.shutdownVm(vmName);
-            Map<String, String> response = new HashMap<>();
-            response.put("status", "success");
-            response.put("message", result);
-            return ResponseEntity.ok(response);
-        } catch (ExternalOperationException e) {
-            return handleExternalOperationError(e);
+            if (vmAppService.destroyVm(actor.getUserId(), vmName).isEmpty()) {
+                return ResponseEntity.status(409).body(Map.of("status", "error", "message", "VM destroy conflict"));
+            }
+            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " destroyed"));
+        } catch (NoSuchElementException e) {
+            return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
+        } catch (VmAppService.VmOperationFailure e) {
+            return handleVmOperationFailure(e, "VM destroy requires review");
         }
     }
 
@@ -257,6 +249,13 @@ public class VMController {
 //        List<VmDTO> vmDTOS = modelVms.stream().map(VmDTO::new).collect(Collectors.toList());
 //        return ResponseEntity.ok(vmDTOS);
 //    }
+
+    private ResponseEntity<?> handleVmOperationFailure(VmAppService.VmOperationFailure e, String reviewMessage) {
+        if (e.getCause() instanceof ExternalOperationException external) {
+            return handleExternalOperationError(external);
+        }
+        return ResponseEntity.status(500).body(Map.of("status", "error", "outcome", "UNKNOWN", "message", reviewMessage));
+    }
 
     private ResponseEntity<?> handleExternalOperationError(ExternalOperationException e) {
         return ResponseEntity.status(500).body(Map.of(

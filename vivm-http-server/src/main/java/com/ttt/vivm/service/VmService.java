@@ -1,6 +1,5 @@
 package com.ttt.vivm.service;
 
-import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.cycle.port.VirtualizationGateway;
 import com.ttt.vivm.model.*;
 import com.ttt.vivm.repository.ImgRepository;
@@ -133,35 +132,6 @@ public class VmService {
     }
 
     // --------------------------------操作虚拟机-----------------------------------
-    // 关闭虚拟机
-    public String shutdownVm(String vmName) {
-//        Domain domain = libvirtConnector.getConnection().domainLookupByName(vmName);
-//        domain.shutdown();
-//        return "VM " + vmName + " shutdown";
-        return destroyVm(vmName);
-    }
-
-    // 强制关闭虚拟机
-    public String destroyVm(String vmName) {
-        if (!virtualizationGateway.forceStopVm(vmName)) {
-            throw new ExternalOperationException("FORCE_STOP_VM", ExternalOperationException.Outcome.UNKNOWN,
-                    "VM is still active after forced stop: " + vmName);
-        }
-        // 同步数据库中的虚拟机状态
-        Optional<Vm> vmOptional = vmRepository.findByVmName(vmName);
-
-        if (vmOptional.isPresent()) {
-            Vm vm = vmOptional.get();
-            vm.setVmStatus(Vm.STOPPED_STATUS);
-            vmRepository.save(vm);   // 保存到数据库
-            // 对虚拟机对应的虚拟镜像解锁
-            int imgId = vm.getImgVm().getImg().getImgId();
-            imageService.unlockImageById(imgId);
-            return "VM " + vmName + " destroyed";
-        }
-        return "VM " + vmName + " destroyed but doesn't exist in database.";
-    }
-
     // 重启虚拟机
     public String restartVm(String vmName) {
         VirtualizationGateway.VirtualMachineRuntime runtime = virtualizationGateway.restartVm(vmName);
