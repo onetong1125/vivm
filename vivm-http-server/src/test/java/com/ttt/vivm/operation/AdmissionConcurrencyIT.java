@@ -1,5 +1,6 @@
 package com.ttt.vivm.operation;
 
+import com.jayway.jsonpath.JsonPath;
 import com.ttt.vivm.connector.FakeExternalEnvironment;
 import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
@@ -30,6 +31,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -41,6 +43,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -566,13 +569,15 @@ class AdmissionConcurrencyIT {
         when(gateway.startVm("vm-71")).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
                 true, 0, null, "localhost:5901", "vm-71"));
 
-        mvc.perform(post("/api/vms/vm-71/start").with(user(owner)).with(csrf()))
+        ResultActions start = mvc.perform(post("/api/vms/vm-71/start").with(user(owner)).with(csrf()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("success"))
                 .andExpect(jsonPath("$.message").value("VM vm-71 started"));
+        assertOperation(start, owner, "START_VM", "SUCCEEDED");
         mvc.perform(post("/api/vms/vm-72/start").with(user(owner)).with(csrf()))
                 .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.status").value("error"));
+                .andExpect(jsonPath("$.status").value("error"))
+                .andExpect(jsonPath("$.operationId").doesNotHaveJsonPath());
 
         verify(gateway).startVm("vm-71");
         verify(gateway, never()).startVm("vm-72");
@@ -587,6 +592,7 @@ class AdmissionConcurrencyIT {
         for (String name : List.of("vm-73", "missing")) {
             mvc.perform(post("/api/vms/{name}/start", name).with(user(other)).with(csrf()).param("actorId", "7"))
                     .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.operationId").doesNotHaveJsonPath())
                     .andExpect(jsonPath("$.message").value("VM unavailable"));
         }
         verifyNoInteractions(gateway);
@@ -603,9 +609,10 @@ class AdmissionConcurrencyIT {
         when(gateway.forceStopVm("vm-74")).thenReturn(true);
 
         mvc.perform(post("/api/vms/vm-74/start").with(user(owner)).with(csrf())).andExpect(status().isOk());
-        mvc.perform(post("/api/vms/vm-74/destroy").with(user(owner)).with(csrf()))
+        ResultActions destroy = mvc.perform(post("/api/vms/vm-74/destroy").with(user(owner)).with(csrf()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("success"));
+        assertOperation(destroy, owner, "DESTROY_VM", "SUCCEEDED");
         assertThat(rows(1120)).isEmpty();
 
         mvc.perform(post("/api/vms/vm-74/start").with(user(owner)).with(csrf())).andExpect(status().isOk());
@@ -620,6 +627,7 @@ class AdmissionConcurrencyIT {
 
         mvc.perform(post("/api/vms/vm-75/destroy").with(user(actor(8))).with(csrf()).param("actorId", "7"))
                 .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.operationId").doesNotHaveJsonPath())
                 .andExpect(jsonPath("$.message").value("VM unavailable"));
         mvc.perform(post("/api/vms/vm-75/shutdown").with(user(actor(7))).with(csrf()))
                 .andExpect(status().isNotFound());
@@ -636,12 +644,53 @@ class AdmissionConcurrencyIT {
         when(gateway.forceStopVm("vm-76")).thenReturn(false);
         User owner = actor(7);
 
-        mvc.perform(post("/api/vms/vm-76/destroy").with(user(owner)).with(csrf()))
+        ResultActions destroy = mvc.perform(post("/api/vms/vm-76/destroy").with(user(owner)).with(csrf()))
                 .andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.outcome").value("UNKNOWN"));
+        assertOperation(destroy, owner, "DESTROY_VM", "REQUIRES_REVIEW");
         assertThat(rows(1140)).containsExactly("1140:READ", "1141:READ", "1142:WRITE");
         mvc.perform(post("/api/vms/vm-76/start").with(user(owner)).with(csrf())).andExpect(status().isConflict());
         verify(gateway).startVm("vm-76");
+    }
+
+    @Test
+    void httpFailedStartReturnsQueryableOperation() throws Exception {
+        seedTree(1150);
+        bindVm(77, 1152);
+        User owner = actor(7);
+        when(gateway.startVm("vm-77")).thenThrow(new ExternalOperationException(
+                "START_VM", ExternalOperationException.Outcome.FAILED, "start rejected"));
+
+        ResultActions start = mvc.perform(post("/api/vms/vm-77/start").with(user(owner)).with(csrf()))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.outcome").value("FAILED"))
+                .andExpect(jsonPath("$.message").value("start rejected"));
+        assertOperation(start, owner, "START_VM", "FAILED");
+    }
+
+    @Test
+    void httpStartRetainsOperationIdWhenTaskUpdateLosesVersionRace() throws Exception {
+        seedTree(1160);
+        bindVm(78, 1162);
+        User owner = actor(7);
+        when(gateway.startVm("vm-78")).thenAnswer(call -> {
+            jdbc.update("UPDATE operation_task SET version = version + 1 WHERE pool_id = 1160");
+            return new VirtualizationGateway.VirtualMachineRuntime(true, 0, null, "localhost:5901", "vm-78");
+        });
+
+        ResultActions start = mvc.perform(post("/api/vms/vm-78/start").with(user(owner)).with(csrf()))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.outcome").value("UNKNOWN"));
+        assertOperation(start, owner, "START_VM", "RUNNING");
+    }
+
+    private void assertOperation(ResultActions response, User owner, String type, String expectedStatus) throws Exception {
+        String id = JsonPath.read(response.andReturn().getResponse().getContentAsString(), "$.operationId");
+        mvc.perform(get("/api/operations/{id}", id).with(user(owner)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.operationId").value(id))
+                .andExpect(jsonPath("$.operationType").value(type))
+                .andExpect(jsonPath("$.status").value(expectedStatus));
     }
 
     private User actor(int id) {

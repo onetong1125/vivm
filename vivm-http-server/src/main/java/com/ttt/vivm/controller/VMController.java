@@ -1,6 +1,7 @@
 package com.ttt.vivm.controller;
 
 import com.ttt.vivm.cycle.application.VmAppService;
+import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.dto.VmDetailsDTO;
 import com.ttt.vivm.model.Img;
@@ -159,10 +160,12 @@ public class VMController {
     @PostMapping("/{vmName}/start")
     public ResponseEntity<?> startVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
         try {
-            if (vmAppService.startVm(actor.getUserId(), vmName).isEmpty()) {
+            Optional<OperationE> operation = vmAppService.startVm(actor.getUserId(), vmName);
+            if (operation.isEmpty()) {
                 return ResponseEntity.status(409).body(Map.of("status", "error", "message", "VM start conflict"));
             }
-            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " started"));
+            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " started",
+                    "operationId", operation.get().id()));
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
         } catch (VmAppService.StartFailure e) {
@@ -173,10 +176,12 @@ public class VMController {
     @PostMapping("/{vmName}/destroy")
     public ResponseEntity<?> destroyVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
         try {
-            if (vmAppService.destroyVm(actor.getUserId(), vmName).isEmpty()) {
+            Optional<OperationE> operation = vmAppService.destroyVm(actor.getUserId(), vmName);
+            if (operation.isEmpty()) {
                 return ResponseEntity.status(409).body(Map.of("status", "error", "message", "VM destroy conflict"));
             }
-            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " destroyed"));
+            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " destroyed",
+                    "operationId", operation.get().id()));
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
         } catch (VmAppService.VmOperationFailure e) {
@@ -251,10 +256,14 @@ public class VMController {
 //    }
 
     private ResponseEntity<?> handleVmOperationFailure(VmAppService.VmOperationFailure e, String reviewMessage) {
+        String outcome = "UNKNOWN";
+        String message = reviewMessage;
         if (e.getCause() instanceof ExternalOperationException external) {
-            return handleExternalOperationError(external);
+            outcome = external.outcome().name();
+            message = external.getMessage();
         }
-        return ResponseEntity.status(500).body(Map.of("status", "error", "outcome", "UNKNOWN", "message", reviewMessage));
+        return ResponseEntity.status(500).body(Map.of("status", "error", "outcome", outcome,
+                "message", message, "operationId", e.operation().id()));
     }
 
     private ResponseEntity<?> handleExternalOperationError(ExternalOperationException e) {

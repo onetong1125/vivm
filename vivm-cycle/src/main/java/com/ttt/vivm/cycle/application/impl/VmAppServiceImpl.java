@@ -9,11 +9,14 @@ import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository;
 import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.cycle.port.VirtualizationGateway;
 import java.time.LocalDateTime;
+import java.util.ConcurrentModificationException;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.TransactionException;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -38,7 +41,10 @@ public class VmAppServiceImpl implements VmAppService {
         if (!admissions.tryAdmitVmStart(vmId, task)) {
             return Optional.empty();
         }
-        OperationE executing = operations.update(task, task.beginRemoteExecution());
+        return executeAdmitted(task, executing -> start(vmId, vmName, executing));
+    }
+
+    private OperationE start(int vmId, String vmName, OperationE executing) {
         VirtualizationGateway.VirtualMachineRuntime runtime;
         try {
             runtime = gateway.startVm(vmName);
@@ -60,7 +66,10 @@ public class VmAppServiceImpl implements VmAppService {
             return Optional.empty();
         }
 
-        OperationE executing = operations.update(task, task.beginRemoteExecution());
+        return executeAdmitted(task, executing -> destroy(vmId, vmName, startHolder.get(), executing));
+    }
+
+    private OperationE destroy(int vmId, String vmName, String startHolder, OperationE executing) {
         boolean stopped;
         try {
             stopped = gateway.forceStopVm(vmName);
@@ -70,7 +79,17 @@ public class VmAppServiceImpl implements VmAppService {
         if (!stopped) {
             throw review(executing, new IllegalStateException("VM is still active after forced stop"));
         }
-        return finish(executing, (updating, completed) -> vms.completeDestroy(vmId, startHolder.get(), updating, completed));
+        return finish(executing, (updating, completed) -> vms.completeDestroy(vmId, startHolder, updating, completed));
+    }
+
+    private Optional<OperationE> executeAdmitted(OperationE task, Function<OperationE, OperationE> execute) {
+        try {
+            OperationE executing = operations.update(task, task.beginRemoteExecution());
+            return Optional.of(execute.apply(executing));
+        } catch (DataAccessException | TransactionException | ConcurrentModificationException error) {
+            // Admission committed this ID even if a later transition could not be persisted.
+            throw failure(task, error);
+        }
     }
 
     private int findVmId(String vmName) {
@@ -98,14 +117,14 @@ public class VmAppServiceImpl implements VmAppService {
         return task.operationType() == OperationType.START_VM ? new StartFailure(task, cause) : new VmOperationFailure(task, cause);
     }
 
-    private Optional<OperationE> finish(OperationE executing, BiConsumer<OperationE, OperationE> commitMetadata) {
+    private OperationE finish(OperationE executing, BiConsumer<OperationE, OperationE> commitMetadata) {
         OperationE current = executing;
         try {
             current = operations.update(current, current.markRemoteSucceeded());
             current = operations.update(current, current.beginMetadataUpdate());
             OperationE completed = current.succeed(LocalDateTime.now());
             commitMetadata.accept(current, completed);
-            return Optional.of(completed);
+            return completed;
         } catch (DataAccessException error) {
             throw review(current, error);
         }
