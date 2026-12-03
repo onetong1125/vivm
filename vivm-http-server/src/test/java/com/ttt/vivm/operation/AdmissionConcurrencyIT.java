@@ -7,6 +7,7 @@ import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
 import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.cycle.port.VirtualizationGateway;
+import com.ttt.vivm.cycle.port.ImageStorageGateway.StoredImage;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
@@ -17,6 +18,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -47,6 +49,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -76,6 +79,10 @@ class AdmissionConcurrencyIT {
 
     @BeforeAll
     static void createActors(@Autowired JdbcTemplate jdbc) {
+        // Legacy fixtures use explicit IDs; HTTP creation gets IDs from a separate range.
+        jdbc.execute("ALTER TABLE vm AUTO_INCREMENT = 10000");
+        jdbc.execute("ALTER TABLE pool AUTO_INCREMENT = 10000");
+        jdbc.execute("ALTER TABLE img AUTO_INCREMENT = 10000");
         jdbc.update("""
                 INSERT INTO `user` (user_id, user_name, user_pwd, role, oss_space, email, balance) VALUES
                     (7, 'owner', 'unused', 0, 0, 'owner@example.com', 0),
@@ -691,6 +698,87 @@ class AdmissionConcurrencyIT {
                 .andExpect(jsonPath("$.operationId").value(id))
                 .andExpect(jsonPath("$.operationType").value(type))
                 .andExpect(jsonPath("$.status").value(expectedStatus));
+    }
+
+    @Test
+    void concurrentCloneInAnotherPoolCannotClaimTheSameVmName() throws Exception {
+        seedTree(1200);
+        seedTree(1210);
+        jdbc.update("UPDATE img SET img_size=1, status=1, vm_img_path=CONCAT('/images/', img_id) WHERE img_id IN (1202, 1212)");
+        CountDownLatch executing = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        when(gateway.createCloneVm("global-name", "/images/1202")).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            executing.countDown();
+            assertThat(finish.await(10, TimeUnit.SECONDS)).isTrue();
+            return new VirtualizationGateway.VirtualMachineRuntime(false, 1, null, null, "test");
+        });
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Future<ResultActions> first = worker.submit(() -> mvc.perform(post("/api/vms/createClone")
+                    .with(user(actor(7))).with(csrf()).param("vmName", "global-name").param("imgId", "1202")));
+            assertThat(executing.await(10, TimeUnit.SECONDS)).isTrue();
+            mvc.perform(post("/api/vms/createClone").with(user(actor(7))).with(csrf())
+                            .param("vmName", "global-name").param("imgId", "1212"))
+                    .andExpect(status().isConflict());
+            verify(gateway, never()).createCloneVm("global-name", "/images/1212");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM pool_admission WHERE pool_id=1210", Integer.class)).isZero();
+            finish.countDown();
+            assertOperation(first.get(10, TimeUnit.SECONDS).andExpect(status().isOk()), actor(7), "CREATE_CLONE_VM", "SUCCEEDED");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE resource_name='global-name'",
+                    Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM operation_task WHERE command_snapshot='global-name'",
+                    Integer.class)).isOne();
+        } finally {
+            finish.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void existingPoolRejectsTemplateAndRollsBackItsVmNameClaim() throws Exception {
+        jdbc.update("INSERT INTO pool (name) VALUES ('existing-pool')");
+        mvc.perform(post("/api/vms/createModel").with(user(actor(7))).with(csrf())
+                        .param("vmName", "existing-pool").param("size", "1").param("isoFileName", "test.iso"))
+                .andExpect(status().isConflict());
+        verifyNoInteractions(gateway);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE resource_name='existing-pool'",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void rejectedFirstPoolCreationReleasesNamesAndRetryCanComplete() throws Exception {
+        doThrow(new ExternalOperationException("CREATE_POOL", ExternalOperationException.Outcome.FAILED, "pool rejected"))
+                .doNothing().when(gateway).createPool("retry-template", "/var/lib/libvirt/images/retry-template");
+        when(gateway.createBaseImage("retry-template", "retry-template", 1))
+                .thenReturn(new StoredImage(1024, "/images/retry-template"));
+        when(gateway.createModelVm("retry-template", "/images/retry-template", "/home/xuyitong/isoFile/test.iso"))
+                .thenReturn(new VirtualizationGateway.VirtualMachineRuntime(false, 1024, null, null, "test-model"));
+
+        var request = post("/api/vms/createModel").with(user(actor(7))).with(csrf())
+                .param("vmName", "retry-template").param("size", "1").param("isoFileName", "test.iso");
+        assertOperation(mvc.perform(request).andExpect(status().isInternalServerError()), actor(7), "CREATE_MODEL_VM", "FAILED");
+        assertOperation(mvc.perform(request).andExpect(status().isOk()), actor(7), "CREATE_MODEL_VM", "SUCCEEDED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE resource_name='retry-template'",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void partialTemplateCreationKeepsBothNamesForReview() throws Exception {
+        when(gateway.createBaseImage("partial", "partial", 1)).thenThrow(new ExternalOperationException(
+                "CREATE_BASE_IMAGE", ExternalOperationException.Outcome.FAILED, "image rejected after pool creation"));
+        ResultActions response = mvc.perform(post("/api/vms/createModel").with(user(actor(7))).with(csrf())
+                        .param("vmName", "partial").param("size", "1").param("isoFileName", "test.iso"))
+                .andExpect(status().isInternalServerError());
+        assertOperation(response, actor(7), "CREATE_MODEL_VM", "REQUIRES_REVIEW");
+        assertThat(jdbc.queryForList("SELECT resource_type FROM creation_name_reservation WHERE resource_name='partial'",
+                String.class)).containsExactlyInAnyOrder("VM", "POOL");
+        mvc.perform(post("/api/vms/createModel").with(user(actor(7))).with(csrf())
+                        .param("vmName", "partial").param("size", "1").param("isoFileName", "test.iso"))
+                .andExpect(status().isConflict());
+        int partialPool = jdbc.queryForObject("SELECT id FROM pool WHERE name='partial'", Integer.class);
+        assertThat(admissions.tryAdmit(partialPool, newOperation())).isFalse();
+        verify(gateway).createPool("partial", "/var/lib/libvirt/images/partial");
     }
 
     private User actor(int id) {

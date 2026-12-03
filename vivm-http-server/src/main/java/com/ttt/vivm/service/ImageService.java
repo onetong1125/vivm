@@ -62,9 +62,8 @@ public class ImageService {
      * @param sizeGB 镜像大小
      * @param currentUser 执行操作的用户
      * @return 创建的基础镜像的路径
-     * @throws Exception 外部存储操作或数据库操作异常
      */
-    public Img createBaseImage(String poolName, String imageName, long sizeGB, User currentUser) throws Exception {
+    public Img createBaseImage(String poolName, String imageName, long sizeGB, User currentUser) {
         Pool poolModel = poolService.createPool(poolName);
         ImageStorageGateway.StoredImage storedImage = imageStorageGateway.createBaseImage(
                 poolName, imageName, sizeGB);

@@ -2,6 +2,7 @@ package com.ttt.vivm.controller;
 
 import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
+import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository.CreationConflict;
 import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.dto.VmDetailsDTO;
 import com.ttt.vivm.model.Img;
@@ -61,13 +62,14 @@ public class VMController {
             return ResponseEntity.status(400).body(response);       // 400 Bad Request
         }
         try {
-            // 2. 创建虚拟镜像（包含创建虚拟镜像池，和模版镜像同名）
-            Img img = imageService.createBaseImage(vmName, vmName, size, currentUser);
-            // 3. 创建虚拟机
-            vmService.createModelVm(vmName, img, isoFileName, currentUser);
+            response.put("operationId", vmService.createModelVm(vmName, size, isoFileName, currentUser));
             response.put("status", "success");
             response.put("message", "VM created successfully!");
             return ResponseEntity.ok(response);
+        } catch (CreationConflict e) {
+            return ResponseEntity.status(409).body(Map.of("status", "error", "message", e.getMessage()));
+        } catch (VmAppService.VmOperationFailure e) {
+            return handleCreationFailure(e);
         } catch (Exception e) {
             // 3. 捕获创建失败的异常
             response.put("status", "error");
@@ -111,14 +113,14 @@ public class VMController {
             Img img = imgOptional.get();
             // 4. 创建虚拟机
             System.out.println("Clone vm uses image in: " + img.getVmImgPath());
-            vmService.createCloneVm(vmName, img, currentUser);
+            response.put("operationId", vmService.createCloneVm(vmName, img, currentUser));
             response.put("status", "success");
             response.put("message", "VM created successfully!");
             return ResponseEntity.ok(response);
-        } catch (ExternalOperationException e) {
-            response.put("status", "error");
-            response.put("message", "External operation failed: " + e.getMessage());
-            return ResponseEntity.status(500).body(response);
+        } catch (CreationConflict e) {
+            return ResponseEntity.status(409).body(Map.of("status", "error", "message", e.getMessage()));
+        } catch (VmAppService.VmOperationFailure e) {
+            return handleCreationFailure(e);
         } catch (Exception e) {
             response.put("status", "error");
             response.put("message", "Error: " + e.getMessage());
@@ -254,6 +256,11 @@ public class VMController {
 //        List<VmDTO> vmDTOS = modelVms.stream().map(VmDTO::new).collect(Collectors.toList());
 //        return ResponseEntity.ok(vmDTOS);
 //    }
+
+    private ResponseEntity<?> handleCreationFailure(VmAppService.VmOperationFailure failure) {
+        return ResponseEntity.status(500).body(Map.of("status", "error", "operationId", failure.operation().id(),
+                "message", "VM creation failed; check operation status"));
+    }
 
     private ResponseEntity<?> handleVmOperationFailure(VmAppService.VmOperationFailure e, String reviewMessage) {
         String outcome = "UNKNOWN";

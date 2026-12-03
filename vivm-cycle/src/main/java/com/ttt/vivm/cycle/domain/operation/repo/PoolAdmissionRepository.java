@@ -13,5 +13,16 @@ public interface PoolAdmissionRepository {
     /** Returns the captured start holder only after the stop task has reserved the pool. */
     Optional<String> tryAdmitVmDestroy(int vmId, OperationE operation);
 
+    /** A template claims both names. A clone claims its VM name and the existing image pool. */
+    void admitVmCreation(String name, Integer imageId, OperationE task);
+
+    void finishVmCreation(OperationE expected, OperationE result);
+
+    class CreationConflict extends RuntimeException {
+        public CreationConflict(String message) {
+            super(message);
+        }
+    }
+
     void release(int poolId, String operationId);
 }

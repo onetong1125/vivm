@@ -35,13 +35,13 @@ class MigrationIT {
     }
 
     @Test
-    void emptyDatabaseMigratesToVersionThreeAndJdbcTransactionRollsBackAcrossTables() {
+    void emptyDatabaseMigratesToVersionFourAndJdbcTransactionRollsBackAcrossTables() {
         CONFIG.createDatabase(EMPTY_DATABASE);
         String url = CONFIG.databaseUrl(EMPTY_DATABASE);
 
         migrate(url).migrate();
 
-        assertThat(schemaVersion(url)).isEqualTo("3");
+        assertThat(schemaVersion(url)).isEqualTo("4");
         DriverManagerDataSource dataSource = new DriverManagerDataSource(url, CONFIG.username(), CONFIG.password());
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));

@@ -2,15 +2,19 @@ package com.ttt.vivm.dao.operation.repo.impl;
 
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
+import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
 import com.ttt.vivm.dao.operation.assembler.OperationAssembler;
+import com.ttt.vivm.dao.operation.mapper.CreationNameMapper;
+import com.ttt.vivm.dao.operation.mapper.VmLifecycleMapper;
 import com.ttt.vivm.dao.operation.mapper.OperationMapper;
 import com.ttt.vivm.dao.operation.mapper.PoolAdmissionMapper;
 import com.ttt.vivm.dao.operation.mapper.VmPermissionMapper;
 import com.ttt.vivm.dao.operation.record.OperationRecord;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,9 +25,16 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     private final VmPermissionMapper permissions;
     private final OperationMapper operations;
     private final ImageOccupancyRepository occupancy;
+    private final CreationNameMapper names;
+    private final VmLifecycleMapper lifecycle;
+    private final OperationRepository tasks;
 
     public PoolAdmissionRepositoryImpl(PoolAdmissionMapper admissions, VmPermissionMapper permissions,
-                                       OperationMapper operations, ImageOccupancyRepository occupancy) {
+                                       OperationMapper operations, ImageOccupancyRepository occupancy,
+                                       CreationNameMapper names, VmLifecycleMapper lifecycle, OperationRepository tasks) {
+        this.names = names;
+        this.lifecycle = lifecycle;
+        this.tasks = tasks;
         this.admissions = admissions;
         this.permissions = permissions;
         this.operations = operations;
@@ -34,7 +45,7 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
     public boolean tryAdmit(int poolId, OperationE operation) {
         admissions.lockPool(poolId);
-        if (admissions.findActiveOperation(poolId) != null) {
+        if (poolBusy(poolId)) {
             return false;
         }
 
@@ -46,7 +57,7 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
     public boolean tryAdmitVmStart(int vmId, OperationE operation) {
         PoolAdmissionMapper.VmTarget target = lockAuthorizedVmTarget(vmId, operation.actorId(), OperationType.START_VM);
-        if (admissions.findActiveOperation(target.poolId()) != null) {
+        if (poolBusy(target.poolId())) {
             return false;
         }
         if (!occupancy.tryAcquireForVmStart(target.imageId(), vmId, operation.id(), operation.createdAt())) {
@@ -60,7 +71,7 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
     @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
     public Optional<String> tryAdmitVmDestroy(int vmId, OperationE operation) {
         PoolAdmissionMapper.VmTarget target = lockAuthorizedVmTarget(vmId, operation.actorId(), OperationType.DESTROY_VM);
-        if (admissions.findActiveOperation(target.poolId()) != null) {
+        if (poolBusy(target.poolId())) {
             return Optional.empty();
         }
         String holder = admissions.findWriteHolder(target.imageId(), vmId);
@@ -72,6 +83,43 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
         return Optional.of(holder);
     }
 
+    @Override
+    @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
+    public void admitVmCreation(String name, Integer imageId, OperationE task) {
+        Integer poolId = null;
+        if (imageId != null) {
+            poolId = names.lockImagePool(imageId);
+            if (poolBusy(poolId)) {
+                throw new CreationConflict("Image pool is busy");
+            }
+        }
+        try {
+            names.reserve("VM", name, task.id());
+            if (imageId == null) {
+                names.reserve("POOL", name, task.id());
+            }
+        } catch (DuplicateKeyException conflict) {
+            throw new CreationConflict("Creation name is already reserved");
+        }
+        // Recheck committed resources after acquiring the name, including a previous winner's completed VM.
+        if (names.vmExists(name) || (imageId == null && names.poolExists(name))) {
+            throw new CreationConflict("Creation name is already in use");
+        }
+        reserveAndCreateTask(poolId, task, null, name);
+    }
+
+    @Override
+    @Transactional("jdbcTransactionManager")
+    public void finishVmCreation(OperationE expected, OperationE result) {
+        tasks.update(expected, result);
+        names.release(expected.id());
+        lifecycle.releasePool(expected.id());
+    }
+
+    private boolean poolBusy(int poolId) {
+        return admissions.findActiveOperation(poolId) != null || names.poolBeingCreated(poolId);
+    }
+
     private PoolAdmissionMapper.VmTarget lockAuthorizedVmTarget(int vmId, int actorId, OperationType requiredPermission) {
         PoolAdmissionMapper.VmTarget target = admissions.lockVmTarget(vmId);
         if (target == null || !permissions.canOperateVm(actorId, vmId, target.poolId(), requiredPermission)) {
@@ -80,8 +128,10 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
         return target;
     }
 
-    private void reserveAndCreateTask(int poolId, OperationE operation, String resourceId, String commandSnapshot) {
-        admissions.reserve(poolId, operation.id(), operation.createdAt());
+    private void reserveAndCreateTask(Integer poolId, OperationE operation, String resourceId, String commandSnapshot) {
+        if (poolId != null) {
+            admissions.reserve(poolId, operation.id(), operation.createdAt());
+        }
         OperationRecord record = OperationAssembler.toRecord(operation);
         record.poolId = poolId;
         record.resourceId = resourceId;

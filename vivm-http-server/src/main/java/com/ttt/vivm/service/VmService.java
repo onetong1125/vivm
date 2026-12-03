@@ -1,6 +1,16 @@
 package com.ttt.vivm.service;
 
+import com.ttt.vivm.cycle.application.VmAppService.VmOperationFailure;
+import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
+import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
+import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
+import com.ttt.vivm.cycle.port.ExternalOperationException;
 import com.ttt.vivm.cycle.port.VirtualizationGateway;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.TransactionException;
 import com.ttt.vivm.model.*;
 import com.ttt.vivm.repository.ImgRepository;
 import com.ttt.vivm.repository.ImgVmRepository;
@@ -21,6 +31,8 @@ public class VmService {
     private final ImgVmRepository imgVmRepository;
     private final ImgRepository imgRepository;
     private final ImageService imageService;
+    private final PoolAdmissionRepository admissions;
+    private final OperationRepository operations;
 
     private static final Logger logger = LoggerFactory.getLogger(VmService.class);
 
@@ -32,7 +44,9 @@ public class VmService {
             UserVmRepository userVmRepository,
             ImgVmRepository imgVmRepository,
             ImgRepository imgRepository,
-            ImageService imageService) {
+            ImageService imageService, PoolAdmissionRepository admissions, OperationRepository operations) {
+        this.admissions = admissions;
+        this.operations = operations;
         this.virtualizationGateway = virtualizationGateway;
         this.vmRepository = vmRepository;
         this.userVmRepository = userVmRepository;
@@ -51,55 +65,68 @@ public class VmService {
         return vmRepository.existsByVmName(vmName);
     }
     // --------------------------------创建虚拟机-----------------------------------
-    // 创建模版虚拟机
-    public void createModelVm(String vmName, Img img, String isoName, User currentUser) {
-        String isoPath = isoFileDir + isoName;
-        VirtualizationGateway.VirtualMachineRuntime runtime = virtualizationGateway.createModelVm(
-                vmName, img.getBackImgPath(), isoPath);
+    public String createModelVm(String name, long size, String iso, User actor) {
+        return createReserved(name, actor, OperationType.CREATE_MODEL_VM, null,
+                () -> imageService.createBaseImage(name, name, size, actor),
+                img -> virtualizationGateway.createModelVm(name, img.getBackImgPath(), isoFileDir + iso));
+    }
 
-        // 保存虚拟机元数据到数据库
-        Vm vm = new Vm();
-        vm.setVmName(vmName);
-        vm.setVmType(Vm.MODEL_VM_TYPE);
-        vm.setVmStatus(runtime.running() ? Vm.RUNNING_STATUS : Vm.STOPPED_STATUS);
-        vm.setVmCreateTime(LocalDateTime.now());
-        vm.setVmSize(runtime.diskCapacityBytes());
-        vm.setVmMac(runtime.macAddress());
-        vm.setVmVnc(runtime.vncEndpoint());
-        vm.setVmUuid(runtime.uuid());
-        vmRepository.save(vm);
+    public String createCloneVm(String name, Img image, User actor) {
+        return createReserved(name, actor, OperationType.CREATE_CLONE_VM, image.getImgId(), () -> image,
+                img -> virtualizationGateway.createCloneVm(name, img.getVmImgPath()));
+    }
 
-        // 保存用户和虚拟机的关系数据到数据库
-        UserVmId userVmId = new UserVmId(currentUser.getUserId(), vm.getVmId());
-        UserVm userVm = new UserVm();
-        userVm.setId(userVmId);
-        userVm.setUser(currentUser);
-        userVm.setVm(vm);
-        userVmRepository.save(userVm);
-
-        // 保存虚拟机和虚拟镜像的关系到数据库
-        ImgVmId imgVmId = new ImgVmId(img.getImgId(), vm.getVmId());
-        ImgVm imgVm = new ImgVm();
-        imgVm.setId(imgVmId);
-        imgVm.setImg(img);
-        imgVm.setVm(vm);
-        imgVmRepository.save(imgVm);
-
-        // 如果虚拟机在运行，锁定虚拟镜像
-        if (runtime.running()) {
-            imageService.lockImageById(img.getImgId());
+    private String createReserved(String name, User actor, OperationType type, Integer imageId,
+                                  Supplier<Img> resolveImage, Function<Img, VirtualizationGateway.VirtualMachineRuntime> defineVm) {
+        OperationE task = OperationE.start(UUID.randomUUID().toString(), actor.getUserId(), type, LocalDateTime.now());
+        admissions.admitVmCreation(name, imageId, task);
+        try {
+            OperationE executing = operations.update(task, task.beginRemoteExecution());
+            executeCreation(name, actor, type, resolveImage, defineVm, executing);
+            return task.id();
+        } catch (DataAccessException | TransactionException | ConcurrentModificationException error) {
+            throw new VmOperationFailure(task, error);
         }
     }
 
-    // 创建克隆虚拟机
-    public void createCloneVm(String vmName, Img img, User currentUser) {
-        VirtualizationGateway.VirtualMachineRuntime runtime = virtualizationGateway.createCloneVm(
-                vmName, img.getVmImgPath());
+    private void executeCreation(String name, User actor, OperationType type, Supplier<Img> resolveImage,
+                                 Function<Img, VirtualizationGateway.VirtualMachineRuntime> defineVm, OperationE executing) {
+        Img img;
+        VirtualizationGateway.VirtualMachineRuntime runtime;
+        try {
+            img = resolveImage.get();
+            runtime = defineVm.apply(img);
+        } catch (ExternalOperationException external) {
+            // Only rejection of the first create call proves there is no partial resource to inspect.
+            Set<String> firstCalls = type == OperationType.CREATE_MODEL_VM
+                    ? Set.of("CREATE_POOL", "CREATE_POOL_DIRECTORY") : Set.of("CREATE_VM", "CREATE_CLONE_VM");
+            if (external.outcome() == ExternalOperationException.Outcome.FAILED && firstCalls.contains(external.operation())) {
+                OperationE failed = executing.failRemoteExecution(LocalDateTime.now());
+                admissions.finishVmCreation(executing, failed);
+                throw new VmOperationFailure(failed, external);
+            }
+            throw new VmOperationFailure(operations.update(executing, executing.requireReview()), external);
+        } catch (DataAccessException error) {
+            throw new VmOperationFailure(operations.update(executing, executing.requireReview()), error);
+        }
 
+        OperationE current = executing;
+        try {
+            current = operations.update(current, current.markRemoteSucceeded());
+            current = operations.update(current, current.beginMetadataUpdate());
+            saveCreatedVm(name, type, img, runtime, actor);
+            admissions.finishVmCreation(current, current.succeed(LocalDateTime.now()));
+        } catch (DataAccessException error) {
+            throw new VmOperationFailure(operations.update(current, current.requireReview()), error);
+        }
+    }
+
+    private void saveCreatedVm(String vmName, OperationType type, Img img,
+                               VirtualizationGateway.VirtualMachineRuntime runtime, User currentUser) {
         // 保存虚拟机元数据到数据库
         Vm vm = new Vm();
         vm.setVmName(vmName);
-        vm.setVmType(Vm.CLONE_VM_TYPE);
+        vm.setVmType(type == OperationType.CREATE_MODEL_VM ? Vm.MODEL_VM_TYPE : Vm.CLONE_VM_TYPE);
         vm.setVmStatus(runtime.running() ? Vm.RUNNING_STATUS : Vm.STOPPED_STATUS);
         vm.setVmCreateTime(LocalDateTime.now());
         vm.setVmSize(runtime.diskCapacityBytes());
