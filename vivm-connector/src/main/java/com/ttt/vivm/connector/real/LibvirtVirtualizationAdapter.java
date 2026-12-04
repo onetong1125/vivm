@@ -61,6 +61,15 @@ final class LibvirtVirtualizationAdapter implements VirtualizationGateway {
     }
 
     @Override
+    public boolean isVmStopped(String vmName) {
+        try {
+            return libvirt.get().domainLookupByName(vmName).isActive() == 0;
+        } catch (LibvirtException error) {
+            throw unknown("QUERY_VM_STATE", error);
+        }
+    }
+
+    @Override
     public boolean forceStopVm(String vmName) {
         Domain domain = lookup("FORCE_STOP_VM", vmName);
         try {

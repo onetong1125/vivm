@@ -55,6 +55,17 @@ class FakeConnectorContractTest {
     }
 
     @Test
+    void readsActualVmStateAfterTheStopResponseIsLost() {
+        FakeExternalEnvironment environment = new FakeExternalEnvironment();
+        environment.createCloneVm("vm-a", "/images/a.qcow2");
+        assertThat(environment.isVmStopped("vm-a")).isFalse();
+        environment.loseResponseAfterNext(FakeExternalOperation.FORCE_STOP_VM);
+        assertThatThrownBy(() -> environment.forceStopVm("vm-a")).isInstanceOf(ExternalOperationException.class);
+        assertThat(environment.isVmStopped("vm-a")).isTrue();
+        assertThatThrownBy(() -> environment.isVmStopped("missing")).isInstanceOf(ExternalOperationException.class);
+    }
+
+    @Test
     void shouldAllowAControlledBlockingWindow() throws Exception {
         FakeExternalEnvironment environment = new FakeExternalEnvironment();
         FakeExternalEnvironment.BlockedOperation blocked = environment.blockNext(
