@@ -16,7 +16,10 @@ public interface PoolAdmissionRepository {
     /** A template claims both names. A clone claims its VM name and the existing image pool. */
     void admitVmCreation(String name, Integer imageId, OperationE task);
 
-    void finishVmCreation(OperationE expected, OperationE result);
+    void reserveCreationChain(int imageId, OperationE task);
+
+    /** Settle occupancy after a known VM outcome; a null ID means no running VM to bind. */
+    void finishVmCreation(OperationE expected, OperationE result, Integer runningVmId);
 
     class CreationConflict extends RuntimeException {
         public CreationConflict(String message) {

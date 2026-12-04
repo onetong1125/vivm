@@ -26,7 +26,7 @@ public class ImageOccupancyRepositoryImpl implements ImageOccupancyRepository {
 
     @Override
     @Transactional(transactionManager = "jdbcTransactionManager", isolation = Isolation.READ_COMMITTED)
-    public boolean tryAcquireForVmStart(int imageId, int vmId, String holderId, LocalDateTime acquiredAt) {
+    public boolean tryAcquireForVmStart(int imageId, Integer vmId, String holderId, LocalDateTime acquiredAt) {
         int poolId = mapper.lockPoolForImage(imageId);
         List<ImageE> ancestors = images.findAncestorsIncludingDeleted(imageId);
         if (ancestors.stream().anyMatch(image -> image.poolId() != poolId)) {

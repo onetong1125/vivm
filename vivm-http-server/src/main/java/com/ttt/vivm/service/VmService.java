@@ -95,15 +95,23 @@ public class VmService {
         VirtualizationGateway.VirtualMachineRuntime runtime;
         try {
             img = resolveImage.get();
+            if (type == OperationType.CREATE_MODEL_VM) {
+                admissions.reserveCreationChain(img.getImgId(), executing);
+            }
             runtime = defineVm.apply(img);
+        } catch (PoolAdmissionRepository.CreationConflict conflict) {
+            // The template pool and base image already exist.
+            throw new VmOperationFailure(operations.update(executing, executing.requireReview()), conflict);
         } catch (ExternalOperationException external) {
-            // Only rejection of the first create call proves there is no partial resource to inspect.
-            Set<String> firstCalls = type == OperationType.CREATE_MODEL_VM
-                    ? Set.of("CREATE_POOL", "CREATE_POOL_DIRECTORY") : Set.of("CREATE_VM", "CREATE_CLONE_VM");
-            if (external.outcome() == ExternalOperationException.Outcome.FAILED && firstCalls.contains(external.operation())) {
-                OperationE failed = executing.failRemoteExecution(LocalDateTime.now());
-                admissions.finishVmCreation(executing, failed);
-                throw new VmOperationFailure(failed, external);
+            boolean poolRejected = type == OperationType.CREATE_MODEL_VM
+                    && Set.of("CREATE_POOL", "CREATE_POOL_DIRECTORY").contains(external.operation());
+            boolean vmRejected = Set.of("CREATE_VM", type.name()).contains(external.operation());
+            if (external.outcome() == ExternalOperationException.Outcome.FAILED && (poolRejected || vmRejected)) {
+                // A rejected template VM leaves its already-created pool and base image for review.
+                OperationE result = type == OperationType.CREATE_MODEL_VM && vmRejected
+                        ? executing.requireReview() : executing.failRemoteExecution(LocalDateTime.now());
+                admissions.finishVmCreation(executing, result, null);
+                throw new VmOperationFailure(result, external);
             }
             throw new VmOperationFailure(operations.update(executing, executing.requireReview()), external);
         } catch (DataAccessException error) {
@@ -114,14 +122,14 @@ public class VmService {
         try {
             current = operations.update(current, current.markRemoteSucceeded());
             current = operations.update(current, current.beginMetadataUpdate());
-            saveCreatedVm(name, type, img, runtime, actor);
-            admissions.finishVmCreation(current, current.succeed(LocalDateTime.now()));
+            int vmId = saveCreatedVm(name, type, img, runtime, actor);
+            admissions.finishVmCreation(current, current.succeed(LocalDateTime.now()), runtime.running() ? vmId : null);
         } catch (DataAccessException error) {
             throw new VmOperationFailure(operations.update(current, current.requireReview()), error);
         }
     }
 
-    private void saveCreatedVm(String vmName, OperationType type, Img img,
+    private int saveCreatedVm(String vmName, OperationType type, Img img,
                                VirtualizationGateway.VirtualMachineRuntime runtime, User currentUser) {
         // 保存虚拟机元数据到数据库
         Vm vm = new Vm();
@@ -155,7 +163,7 @@ public class VmService {
         if (runtime.running()) {
             imageService.lockImageById(img.getImgId());
         }
-
+        return vm.getVmId();
     }
 
     // --------------------------------操作虚拟机-----------------------------------

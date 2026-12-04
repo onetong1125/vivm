@@ -33,6 +33,12 @@ public interface VmLifecycleMapper {
             """)
     void markLegacyImageUnlocked(@Param("vmId") int vmId, @Param("holder") String startHolder);
 
+    @Update("UPDATE image_occupancy SET vm_id = #{vmId} WHERE holder_id = #{holder} AND vm_id IS NULL")
+    int bindCreationOccupancy(@Param("holder") String holder, @Param("vmId") int vmId);
+
+    @Delete("DELETE FROM image_occupancy WHERE holder_id = #{holder} AND vm_id IS NULL")
+    void releaseCreationOccupancy(String holder);
+
     @Delete("DELETE FROM pool_admission WHERE operation_id = #{holder}")
     void releasePool(@Param("holder") String holder);
 }

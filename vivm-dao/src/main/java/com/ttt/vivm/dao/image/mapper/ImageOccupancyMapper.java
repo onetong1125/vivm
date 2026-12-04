@@ -37,7 +37,7 @@ public interface ImageOccupancyMapper {
             </script>
             """)
     void insertGroup(@Param("requested") Set<ImageOccupancy> requested, @Param("holderId") String holderId,
-                     @Param("vmId") int vmId, @Param("acquiredAt") LocalDateTime acquiredAt);
+                     @Param("vmId") Integer vmId, @Param("acquiredAt") LocalDateTime acquiredAt);
 
     @Delete("DELETE FROM image_occupancy WHERE holder_id = #{holderId} AND vm_id = #{vmId}")
     void deleteForVm(@Param("vmId") int vmId, @Param("holderId") String holderId);

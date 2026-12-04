@@ -718,6 +718,7 @@ class AdmissionConcurrencyIT {
             Future<ResultActions> first = worker.submit(() -> mvc.perform(post("/api/vms/createClone")
                     .with(user(actor(7))).with(csrf()).param("vmName", "global-name").param("imgId", "1202")));
             assertThat(executing.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(rows(1200)).containsExactly("1200:READ", "1201:READ", "1202:WRITE");
             mvc.perform(post("/api/vms/createClone").with(user(actor(7))).with(csrf())
                             .param("vmName", "global-name").param("imgId", "1212"))
                     .andExpect(status().isConflict());
@@ -725,6 +726,7 @@ class AdmissionConcurrencyIT {
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM pool_admission WHERE pool_id=1210", Integer.class)).isZero();
             finish.countDown();
             assertOperation(first.get(10, TimeUnit.SECONDS).andExpect(status().isOk()), actor(7), "CREATE_CLONE_VM", "SUCCEEDED");
+            assertThat(rows(1200)).isEmpty(); // The gateway confirmed the new VM is stopped.
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE resource_name='global-name'",
                     Integer.class)).isZero();
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM operation_task WHERE command_snapshot='global-name'",
@@ -753,12 +755,20 @@ class AdmissionConcurrencyIT {
         when(gateway.createBaseImage("retry-template", "retry-template", 1))
                 .thenReturn(new StoredImage(1024, "/images/retry-template"));
         when(gateway.createModelVm("retry-template", "/images/retry-template", "/home/xuyitong/isoFile/test.iso"))
-                .thenReturn(new VirtualizationGateway.VirtualMachineRuntime(false, 1024, null, null, "test-model"));
+                .thenAnswer(call -> {
+                    assertThat(jdbc.queryForObject("""
+                            SELECT COUNT(*) FROM image_occupancy o JOIN img i ON i.img_id = o.image_id
+                            WHERE i.img_name = 'retry-template' AND o.mode = 'WRITE' AND o.vm_id IS NULL
+                            """, Integer.class)).isOne();
+                    return new VirtualizationGateway.VirtualMachineRuntime(true, 1024, null, null, "test-model");
+                });
 
         var request = post("/api/vms/createModel").with(user(actor(7))).with(csrf())
                 .param("vmName", "retry-template").param("size", "1").param("isoFileName", "test.iso");
         assertOperation(mvc.perform(request).andExpect(status().isInternalServerError()), actor(7), "CREATE_MODEL_VM", "FAILED");
         assertOperation(mvc.perform(request).andExpect(status().isOk()), actor(7), "CREATE_MODEL_VM", "SUCCEEDED");
+        when(gateway.forceStopVm("retry-template")).thenReturn(true);
+        assertThat(vmAppService.destroyVm(7, "retry-template")).isPresent();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE resource_name='retry-template'",
                 Integer.class)).isZero();
     }
@@ -779,6 +789,72 @@ class AdmissionConcurrencyIT {
         int partialPool = jdbc.queryForObject("SELECT id FROM pool WHERE name='partial'", Integer.class);
         assertThat(admissions.tryAdmit(partialPool, newOperation())).isFalse();
         verify(gateway).createPool("partial", "/var/lib/libvirt/images/partial");
+    }
+
+    @Test
+    void rejectedTemplateVmReleasesWriteButKeepsPartialCreationForReview() throws Exception {
+        String name = "rejected-template";
+        when(gateway.createBaseImage(name, name, 1)).thenReturn(new StoredImage(1024, "/images/rejected"));
+        when(gateway.createModelVm(name, "/images/rejected", "/home/xuyitong/isoFile/test.iso")).thenThrow(
+                new ExternalOperationException("CREATE_MODEL_VM", ExternalOperationException.Outcome.FAILED, "VM rejected"));
+        ResultActions response = mvc.perform(post("/api/vms/createModel").with(user(actor(7))).with(csrf())
+                .param("vmName", name).param("size", "1").param("isoFileName", "test.iso"))
+                .andExpect(status().isInternalServerError());
+        assertOperation(response, actor(7), "CREATE_MODEL_VM", "REQUIRES_REVIEW");
+        String id = JsonPath.read(response.andReturn().getResponse().getContentAsString(), "$.operationId");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM image_occupancy WHERE holder_id=?", Integer.class, id)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE operation_id=?", Integer.class, id))
+                .isEqualTo(2);
+    }
+
+    @Test
+    void cloneAutoStartBlocksAncestorWriterUntilConfirmedDestroy() throws Exception {
+        seedTree(1300);
+        bindVm(131, 1300);
+        jdbc.update("UPDATE img SET img_size=1, status=1, vm_img_path='/images/leaf' WHERE img_id=1302");
+        when(gateway.createCloneVm("running-clone", "/images/leaf")).thenReturn(
+                new VirtualizationGateway.VirtualMachineRuntime(true, 1, null, null, "running-clone"));
+
+        ResultActions created = mvc.perform(post("/api/vms/createClone").with(user(actor(7))).with(csrf())
+                .param("vmName", "running-clone").param("imgId", "1302")).andExpect(status().isOk());
+        String id = JsonPath.read(created.andReturn().getResponse().getContentAsString(), "$.operationId");
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM image_occupancy o JOIN vm v ON v.vm_id = o.vm_id
+                WHERE v.vm_name = 'running-clone' AND o.holder_id = ?
+                """, Integer.class, id)).isEqualTo(3);
+        assertThat(vmAppService.startVm(7, "vm-131")).isEmpty();
+        verify(gateway, never()).startVm("vm-131");
+        when(gateway.forceStopVm("running-clone")).thenReturn(true);
+        assertThat(vmAppService.destroyVm(7, "running-clone")).isPresent();
+        assertThat(rows(1300)).isEmpty();
+    }
+
+    @Test
+    void ancestorWriterRejectsCloneBeforeTaskAndGateway() throws Exception {
+        seedTree(1310);
+        jdbc.update("UPDATE img SET img_size=1, status=1, vm_img_path='/images/conflict' WHERE img_id=1312");
+        assertThat(acquire(1310, 132, "existing")).isTrue();
+        mvc.perform(post("/api/vms/createClone").with(user(actor(7))).with(csrf())
+                        .param("vmName", "blocked-clone").param("imgId", "1312")).andExpect(status().isConflict());
+        assertThat(rows(1310)).containsExactly("1310:WRITE");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM operation_task WHERE command_snapshot='blocked-clone'",
+                Integer.class)).isZero();
+        verifyNoInteractions(gateway);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void cloneFailureKeepsTheChainOnlyForUncertainRemoteResult(boolean uncertain) throws Exception {
+        int root = uncertain ? 1320 : 1330;
+        seedTree(root);
+        jdbc.update("UPDATE img SET img_size=1, status=1, vm_img_path='/images/failure' WHERE img_id=?", root + 2);
+        String name = "failed-clone-" + root;
+        when(gateway.createCloneVm(name, "/images/failure")).thenThrow(new ExternalOperationException("CREATE_VM",
+                uncertain ? ExternalOperationException.Outcome.UNKNOWN : ExternalOperationException.Outcome.FAILED, "create failed"));
+        ResultActions result = mvc.perform(post("/api/vms/createClone").with(user(actor(7))).with(csrf())
+                .param("vmName", name).param("imgId", String.valueOf(root + 2))).andExpect(status().isInternalServerError());
+        assertOperation(result, actor(7), "CREATE_CLONE_VM", uncertain ? "REQUIRES_REVIEW" : "FAILED");
+        assertThat(rows(root)).hasSize(uncertain ? 3 : 0);
     }
 
     private User actor(int id) {

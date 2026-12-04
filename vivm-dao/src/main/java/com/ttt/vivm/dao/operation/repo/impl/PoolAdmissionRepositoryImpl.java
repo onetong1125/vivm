@@ -2,6 +2,7 @@ package com.ttt.vivm.dao.operation.repo.impl;
 
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
@@ -14,6 +15,7 @@ import com.ttt.vivm.dao.operation.mapper.VmPermissionMapper;
 import com.ttt.vivm.dao.operation.record.OperationRecord;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Isolation;
@@ -105,15 +107,32 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
         if (names.vmExists(name) || (imageId == null && names.poolExists(name))) {
             throw new CreationConflict("Creation name is already in use");
         }
+        if (imageId != null) {
+            reserveCreationChain(imageId, task);
+        }
         reserveAndCreateTask(poolId, task, null, name);
     }
 
     @Override
+    public void reserveCreationChain(int imageId, OperationE task) {
+        if (!occupancy.tryAcquireForVmStart(imageId, null, task.id(), task.createdAt())) {
+            throw new CreationConflict("Image chain is occupied");
+        }
+    }
+
+    @Override
     @Transactional("jdbcTransactionManager")
-    public void finishVmCreation(OperationE expected, OperationE result) {
+    public void finishVmCreation(OperationE expected, OperationE result, Integer runningVmId) {
         tasks.update(expected, result);
-        names.release(expected.id());
-        lifecycle.releasePool(expected.id());
+        if (runningVmId == null) {
+            lifecycle.releaseCreationOccupancy(expected.id());
+        } else if (lifecycle.bindCreationOccupancy(expected.id(), runningVmId) == 0) {
+            throw new DataRetrievalFailureException("Missing creation occupancy for " + expected.id());
+        }
+        if (result.status() != OperationStatus.REQUIRES_REVIEW) {
+            names.release(expected.id());
+            lifecycle.releasePool(expected.id());
+        }
     }
 
     private boolean poolBusy(int poolId) {
