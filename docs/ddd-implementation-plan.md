@@ -156,20 +156,20 @@ R4 先使用每池短数据库事务序列化准入判定，记录池级活动�
 
 ### R4：最小操作记录与原子准入
 
-验收基线为 `941bd6f`。模板 VM 创建、克隆 VM 创建、启动和强制断电已接入操作记录与准入。全量写入口的切换条件见[冲突入口覆盖](refactoring/permission-matrix.md#冲突入口覆盖)。
+模板 VM 创建、克隆 VM 创建、启动和强制断电已接入操作记录与准入。全量写入口的切换条件见[冲突入口覆盖](refactoring/permission-matrix.md#冲突入口覆盖)。
 
 - [x] **任务记录与查询。** `GET /api/operations/{id}` 按登录用户查询自己的任务。已接入的四条命令在成功和已处理的任务执行失败响应中返回 `operationId`。准入被拒时尚未创建任务。版本条件更新防止旧请求覆盖新状态。[任务持久化测试](../vivm-http-server/src/test/java/com/ttt/vivm/operation/OperationRepositoryIT.java) · [查询权限测试](../vivm-http-server/src/test/java/com/ttt/vivm/operation/OperationQueryContractTest.java)
 - [x] **名称与池准入。** 创建模板 VM 在同一事务预留全局 VM 名和池名并记录任务，取得基础镜像后在自动启动前占用镜像链。创建克隆 VM 在已有池内检查活动操作，将 VM 名称、池预留、镜像链占用与任务一起提交。跨池同名竞争由 `concurrentCloneInAnotherPoolCannotClaimTheSameVmName` 验证。[准入实现](../vivm-dao/src/main/java/com/ttt/vivm/dao/operation/repo/impl/PoolAdmissionRepositoryImpl.java)
 - [x] **镜像占用与核对。** 运行中的 VM 独占目标镜像写权限，共享全部祖先的读权限。启动核对确认运行并取得 VNC 后释放池预留，保留镜像占用。断电核对确认停止后按原启动持有者释放占用。无法确认时继续待核对。核对只查询远端状态，显式重试断电按原任务版本执行。[启动与断电用例](../vivm-cycle/src/main/java/com/ttt/vivm/cycle/application/impl/VmAppServiceImpl.java)
 - [x] **并发与事务回滚。** 已验证同镜像双启动只准入一个、祖先与后代双向读写互斥、兄弟共享祖先、停止一台保留另一台的读占用。模板和克隆 VM 的远端创建均在事务外执行。最后一步释放预留失败时，本次 VM 和关联记录回滚，原任务和对应预留可供核对。见 `lastCreationWriteRollsBackVmAndLinksButKeepsOriginalReservation`。[占用规则测试](../vivm-cycle/src/test/java/com/ttt/vivm/cycle/domain/resource/image/service/ImageOccupancyTest.java) · [MySQL 准入与 HTTP 集成测试](../vivm-http-server/src/test/java/com/ttt/vivm/operation/AdmissionConcurrencyIT.java)
+- [x] **任务响应。** 四条 VM 命令共用命令回执。准入被拒时省略 `operationId`。核对或重试已有任务时，阶段或版本冲突返回 HTTP 409 和原任务编号，调用方可凭编号查询最新状态。核对成功返回任务快照，包含状态、步骤和版本。[命令回执](../vivm-http-server/src/main/java/com/ttt/vivm/dto/OperationResponseDTO.java) · [任务接口](../vivm-http-server/src/main/java/com/ttt/vivm/controller/OperationController.java)
 
-本次在该基线上运行全部 Maven 单测和集成测试，共 124 项通过，其中 `AdmissionConcurrencyIT` 62 项。准入测试使用本机 MySQL 和模拟虚拟化网关，真实 libvirt 联调仍待验证。
+R4 后端验收测试已通过。全量 Maven 单测和集成测试共 125 项全部通过，其中 `AdmissionConcurrencyIT` 63 项，无跳过。准入测试使用本机 MySQL 和模拟虚拟化网关，真实 libvirt 联调仍待验证。
 
-**仍有缺口**
+**后续批次承接**
 
-- [ ] 创建任务结果未知或留下部分产物时，可按编号查询 `REQUIRES_REVIEW`。现有手动核对入口只处理已有 VM 的启动与强制断电。创建核对需要能识别原任务的外部产物和预留；创建执行中断后的恢复仍待实现。见 [VmService](../vivm-http-server/src/main/java/com/ttt/vivm/service/VmService.java) 与[任务接口](../vivm-http-server/src/main/java/com/ttt/vivm/controller/OperationController.java)。
-- [ ] 统一任务响应。当前 VM 命令使用 Map，任务查询使用 `OperationViewDTO`。已有任务的核对或重试请求因阶段或版本冲突返回 409 时，响应体仅含提示，原任务编号在请求路径中。
-- [ ] 完成其余写入口的准入迁移。镜像克隆与删除、VM 重启与删除、用户删除和池版本操作仍有旧写入口。各入口的迁移批次及生产切换条件见[权限矩阵](refactoring/permission-matrix.md#冲突入口覆盖)。
+- **R6 负责 VM 创建中断后的核对与恢复。** 创建任务结果未知时，可凭原编号查询 `REQUIRES_REVIEW`。手动核对目前覆盖已有 VM 的启动与强制断电。
+- **R5 至 R8 分批迁移其余写入口。** 镜像克隆与删除、VM 重启与删除、用户删除和池版本操作仍有旧写入口。各入口的迁移批次及生产切换条件见[权限矩阵](refactoring/permission-matrix.md#冲突入口覆盖)。
 
 空库重建沿用 2026-12-04 决定：切换时没有运行中的 VM，镜像占用表从空表起步。首次启动及创建时自动启动均在远端启动前取得镜像链占用。
 
@@ -189,6 +189,7 @@ R4 先使用每池短数据库事务序列化准入判定，记录池级活动�
 
 修改 `controller/VMController.java`、`service/VmService.java`、`frontend/src/pages/VmsPage.vue`；迁移 VM Record/Mapper/Repository，新增 `VmAppService` 与实现。
 
+- [ ] 创建流程中断后，按原任务编号核对远端产物与本地预留，再决定完成任务或清理产物。
 - [ ] 创建模板流程编排池、基础镜像、VM；逐步记录产物，避免最后只记一次“失败”。基础镜像与 VM 名称分别预留。
 - [ ] 创建克隆 VM 和 start 均使用相同占用协议；即使创建后自动启动，也不能绕过读写占用。
 - [ ] shutdown 调用正常关机，返回 202 和“关机请求已受理”，状态保留 STOPPING；确认远端停止才释放占用。destroy 增加独立路由与危险操作按钮；不隐式删除镜像/定义。

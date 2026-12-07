@@ -471,9 +471,8 @@ class AdmissionConcurrencyIT {
                 .thenReturn(Optional.of("x".repeat(300)), Optional.of("localhost:5902"));
         var review = post("/api/operations/{id}/review-start", id).with(user(actor(7))).with(csrf());
         mvc.perform(review).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
-        mvc.perform(review).andExpect(status().isServiceUnavailable());
-        assertThatThrownBy(() -> vmAppService.reviewStart(7, id))
-                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        mvc.perform(review).andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.operationId").value(id));
+        mvc.perform(review).andExpect(status().isInternalServerError()).andExpect(jsonPath("$.operationId").value(id));
         assertThat(operations.findById(id)).contains(pending);
         assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=?", Integer.class, vm)).isZero();
         assertThat(admissions.tryAdmit(pool, newOperation())).isFalse();
@@ -920,9 +919,8 @@ class AdmissionConcurrencyIT {
             when(gateway.isVmStopped(name)).thenReturn(false).thenThrow(new ExternalOperationException(
                     "QUERY_VM_STATE", ExternalOperationException.Outcome.UNKNOWN, "query unavailable")).thenReturn(true);
             mvc.perform(review).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
-            mvc.perform(review).andExpect(status().isServiceUnavailable());
-            assertThatThrownBy(() -> vmAppService.reviewDestroy(7, id))
-                    .isInstanceOf(org.springframework.dao.DataAccessException.class);
+            mvc.perform(review).andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.operationId").value(id));
+            mvc.perform(review).andExpect(status().isInternalServerError()).andExpect(jsonPath("$.operationId").value(id));
             assertThat(operations.findById(id)).contains(pending);
             assertThat(rows(pool)).hasSize(3);
             assertThat(admissions.tryAdmit(pool, newOperation())).isFalse();
@@ -1030,7 +1028,7 @@ class AdmissionConcurrencyIT {
                 .with(user(actor(7))).with(csrf());
         mvc.perform(request).andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
-        mvc.perform(request).andExpect(status().isConflict());
+        mvc.perform(request).andExpect(status().isConflict()).andExpect(jsonPath("$.operationId").value(id));
         verify(gateway, org.mockito.Mockito.times(outcome.equals("query-failed") ? 1 : 2)).forceStopVm(name);
         assertThat(rows(root)).hasSize(3);
         assertThat(admissions.tryAdmit(root, newOperation())).isFalse();
@@ -1043,6 +1041,33 @@ class AdmissionConcurrencyIT {
         var response = mvc.perform(post("/api/vms/{name}/destroy", name).with(user(actor(7))).with(csrf()))
                 .andExpect(status().isInternalServerError()).andReturn().getResponse();
         return JsonPath.read(response.getContentAsString(), "$.operationId");
+    }
+
+    @Test
+    void reviewAndRetryConflictsIdentifyTheOriginalTask() throws Exception {
+        seedTree(2700);
+        bindVm(270, 2702);
+        String name = "vm-270";
+        User owner = actor(7);
+        when(gateway.startVm(name)).thenThrow(new ExternalOperationException(
+                "START_VM", ExternalOperationException.Outcome.FAILED, "start rejected"))
+                .thenReturn(new VirtualizationGateway.VirtualMachineRuntime(true, 0, null, "host:5900", name));
+        var failed = mvc.perform(post("/api/vms/{name}/start", name).with(user(owner)).with(csrf()))
+                .andExpect(status().isInternalServerError()).andReturn().getResponse();
+        String startId = JsonPath.read(failed.getContentAsString(), "$.operationId");
+        mvc.perform(post("/api/operations/{id}/review-start", startId).with(user(owner)).with(csrf()))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.operationId").value(startId));
+
+        vmAppService.startVm(7, name).orElseThrow();
+        when(gateway.forceStopVm(name)).thenThrow(new ExternalOperationException(
+                "FORCE_STOP_VM", ExternalOperationException.Outcome.FAILED, "stop rejected"));
+        var stop = mvc.perform(post("/api/vms/{name}/destroy", name).with(user(owner)).with(csrf()))
+                .andExpect(status().isInternalServerError()).andReturn().getResponse();
+        String stopId = JsonPath.read(stop.getContentAsString(), "$.operationId");
+        mvc.perform(post("/api/operations/{id}/review-destroy", stopId).with(user(owner)).with(csrf()))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.operationId").value(stopId));
+        mvc.perform(post("/api/operations/{id}/retry-destroy", stopId).param("version", "0").with(user(owner)).with(csrf()))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.operationId").value(stopId));
     }
 
     @Test

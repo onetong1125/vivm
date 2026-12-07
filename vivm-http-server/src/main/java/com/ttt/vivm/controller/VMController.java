@@ -4,6 +4,7 @@ import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository.CreationConflict;
 import com.ttt.vivm.cycle.port.ExternalOperationException;
+import com.ttt.vivm.dto.OperationResponseDTO;
 import com.ttt.vivm.dto.VmDetailsDTO;
 import com.ttt.vivm.model.Img;
 import com.ttt.vivm.model.User;
@@ -45,7 +46,7 @@ public class VMController {
      * @return
      */
     @PostMapping("/createModel")
-    public ResponseEntity<?> createModelVm(
+    public ResponseEntity<OperationResponseDTO> createModelVm(
             @RequestParam String vmName,
             @RequestParam Long size,
             @RequestParam String isoFileName,
@@ -54,27 +55,21 @@ public class VMController {
         System.out.println("-----------------API: vms/createModel-----------------");
         // 打印请求参数
         System.out.println("Received data: vmName=" + vmName + ", size=" + size + ", isoFileName=" + isoFileName);
-        Map<String, Object> response = new HashMap<>();
         // 1. 查询数据库看vmName是否重复
         if (vmService.existsVm(vmName)) {
-            response.put("status", "error");
-            response.put("message", "VM name already exists. Please choose another name.");
-            return ResponseEntity.status(400).body(response);       // 400 Bad Request
+            return ResponseEntity.badRequest().body(OperationResponseDTO.error(null,
+                    "VM name already exists. Please choose another name."));
         }
         try {
-            response.put("operationId", vmService.createModelVm(vmName, size, isoFileName, currentUser));
-            response.put("status", "success");
-            response.put("message", "VM created successfully!");
-            return ResponseEntity.ok(response);
+            String operationId = vmService.createModelVm(vmName, size, isoFileName, currentUser);
+            return ResponseEntity.ok(OperationResponseDTO.success(operationId, "VM created successfully!"));
         } catch (CreationConflict e) {
-            return ResponseEntity.status(409).body(Map.of("status", "error", "message", e.getMessage()));
+            return ResponseEntity.status(409).body(OperationResponseDTO.error(null, e.getMessage()));
         } catch (VmAppService.VmOperationFailure e) {
             return handleCreationFailure(e);
         } catch (Exception e) {
             // 3. 捕获创建失败的异常
-            response.put("status", "error");
-            response.put("message", e.getMessage());
-            return ResponseEntity.status(500).body(response);
+            return ResponseEntity.status(500).body(OperationResponseDTO.error(null, e.getMessage()));
         }
     }
 
@@ -86,18 +81,16 @@ public class VMController {
      * @return
      */
     @PostMapping("/createClone")
-    public ResponseEntity<?> createCloneVm(
+    public ResponseEntity<OperationResponseDTO> createCloneVm(
             @RequestParam String vmName,
             @RequestParam String imgId,
             @AuthenticationPrincipal User currentUser
     ) {
         System.out.println("-----------------API: vms/createClone-----------------");
-        Map<String, Object> response = new HashMap<>();
         // 1. 查询数据库看vmName是否重复
         if (vmService.existsVm(vmName)) {
-            response.put("status", "error");
-            response.put("message", "VM name already exists. Please choose another name.");
-            return ResponseEntity.status(400).body(response);       // 400 Bad Request
+            return ResponseEntity.badRequest().body(OperationResponseDTO.error(null,
+                    "VM name already exists. Please choose another name."));
         }
         try {
             // 2. 根据imgId在数据库img
@@ -113,18 +106,14 @@ public class VMController {
             Img img = imgOptional.get();
             // 4. 创建虚拟机
             System.out.println("Clone vm uses image in: " + img.getVmImgPath());
-            response.put("operationId", vmService.createCloneVm(vmName, img, currentUser));
-            response.put("status", "success");
-            response.put("message", "VM created successfully!");
-            return ResponseEntity.ok(response);
+            String operationId = vmService.createCloneVm(vmName, img, currentUser);
+            return ResponseEntity.ok(OperationResponseDTO.success(operationId, "VM created successfully!"));
         } catch (CreationConflict e) {
-            return ResponseEntity.status(409).body(Map.of("status", "error", "message", e.getMessage()));
+            return ResponseEntity.status(409).body(OperationResponseDTO.error(null, e.getMessage()));
         } catch (VmAppService.VmOperationFailure e) {
             return handleCreationFailure(e);
         } catch (Exception e) {
-            response.put("status", "error");
-            response.put("message", "Error: " + e.getMessage());
-            return ResponseEntity.status(500).body(response);
+            return ResponseEntity.status(500).body(OperationResponseDTO.error(null, "Error: " + e.getMessage()));
         }
     }
     // --------------------------------获取虚拟机详情-----------------------------------
@@ -160,32 +149,30 @@ public class VMController {
      * @return
      */
     @PostMapping("/{vmName}/start")
-    public ResponseEntity<?> startVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
+    public ResponseEntity<OperationResponseDTO> startVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
         try {
             Optional<OperationE> operation = vmAppService.startVm(actor.getUserId(), vmName);
             if (operation.isEmpty()) {
-                return ResponseEntity.status(409).body(Map.of("status", "error", "message", "VM start conflict"));
+                return ResponseEntity.status(409).body(OperationResponseDTO.error(null, "VM start conflict"));
             }
-            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " started",
-                    "operationId", operation.get().id()));
+            return ResponseEntity.ok(OperationResponseDTO.success(operation.get().id(), "VM " + vmName + " started"));
         } catch (NoSuchElementException e) {
-            return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
+            return ResponseEntity.status(404).body(OperationResponseDTO.error(null, "VM unavailable"));
         } catch (VmAppService.StartFailure e) {
             return handleVmOperationFailure(e, "VM start requires review");
         }
     }
 
     @PostMapping("/{vmName}/destroy")
-    public ResponseEntity<?> destroyVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
+    public ResponseEntity<OperationResponseDTO> destroyVm(@PathVariable String vmName, @AuthenticationPrincipal User actor) {
         try {
             Optional<OperationE> operation = vmAppService.destroyVm(actor.getUserId(), vmName);
             if (operation.isEmpty()) {
-                return ResponseEntity.status(409).body(Map.of("status", "error", "message", "VM destroy conflict"));
+                return ResponseEntity.status(409).body(OperationResponseDTO.error(null, "VM destroy conflict"));
             }
-            return ResponseEntity.ok(Map.of("status", "success", "message", "VM " + vmName + " destroyed",
-                    "operationId", operation.get().id()));
+            return ResponseEntity.ok(OperationResponseDTO.success(operation.get().id(), "VM " + vmName + " destroyed"));
         } catch (NoSuchElementException e) {
-            return ResponseEntity.status(404).body(Map.of("status", "error", "message", "VM unavailable"));
+            return ResponseEntity.status(404).body(OperationResponseDTO.error(null, "VM unavailable"));
         } catch (VmAppService.VmOperationFailure e) {
             return handleVmOperationFailure(e, "VM destroy requires review");
         }
@@ -257,20 +244,19 @@ public class VMController {
 //        return ResponseEntity.ok(vmDTOS);
 //    }
 
-    private ResponseEntity<?> handleCreationFailure(VmAppService.VmOperationFailure failure) {
-        return ResponseEntity.status(500).body(Map.of("status", "error", "operationId", failure.operation().id(),
-                "message", "VM creation failed; check operation status"));
+    private ResponseEntity<OperationResponseDTO> handleCreationFailure(VmAppService.VmOperationFailure failure) {
+        return ResponseEntity.status(500).body(OperationResponseDTO.error(failure.operation().id(),
+                "VM creation failed; check operation status"));
     }
 
-    private ResponseEntity<?> handleVmOperationFailure(VmAppService.VmOperationFailure e, String reviewMessage) {
+    private ResponseEntity<OperationResponseDTO> handleVmOperationFailure(VmAppService.VmOperationFailure e, String reviewMessage) {
         String outcome = "UNKNOWN";
         String message = reviewMessage;
         if (e.getCause() instanceof ExternalOperationException external) {
             outcome = external.outcome().name();
             message = external.getMessage();
         }
-        return ResponseEntity.status(500).body(Map.of("status", "error", "outcome", outcome,
-                "message", message, "operationId", e.operation().id()));
+        return ResponseEntity.status(500).body(new OperationResponseDTO(e.operation().id(), "error", message, outcome));
     }
 
     private ResponseEntity<?> handleExternalOperationError(ExternalOperationException e) {
