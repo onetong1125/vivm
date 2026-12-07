@@ -431,6 +431,64 @@ class AdmissionConcurrencyIT {
         assertThat(admissions.tryAdmit(840, newOperation())).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"REMOTE_SUCCEEDED", "METADATA_UPDATING"})
+    void startReviewCompletesAfterMetadataWriteRecovers(String failedAt) throws Exception {
+        boolean enteringMetadata = failedAt.equals("REMOTE_SUCCEEDED");
+        int vm = enteringMetadata ? 250 : 251;
+        int pool = vm * 10;
+        String name = "vm-" + vm;
+        seedTree(pool);
+        bindVm(vm, pool + 2);
+        when(gateway.startVm(name)).thenReturn(new VirtualizationGateway.VirtualMachineRuntime(
+                true, 0, null, "localhost:5901", name));
+        // Interrupt the transition into metadata update, or the last write in the completion transaction.
+        jdbc.execute(enteringMetadata ? """
+                CREATE TRIGGER reject_start_metadata BEFORE UPDATE ON operation_task FOR EACH ROW
+                BEGIN IF OLD.operation_type = 'START_VM' AND OLD.resource_id = '%d'
+                    AND NEW.step = 'METADATA_UPDATING' AND NEW.status = 'RUNNING'
+                    THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'metadata unavailable'; END IF; END
+                """.formatted(vm) : """
+                CREATE TRIGGER reject_start_metadata BEFORE DELETE ON pool_admission FOR EACH ROW
+                BEGIN IF OLD.pool_id = %d THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'pool release failed'; END IF; END
+                """.formatted(pool));
+        String id;
+        try {
+            var response = mvc.perform(post("/api/vms/{name}/start", name).with(user(actor(7))).with(csrf()))
+                    .andExpect(status().isInternalServerError()).andReturn().getResponse();
+            id = JsonPath.read(response.getContentAsString(), "$.operationId");
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_start_metadata");
+        }
+        OperationE pending = operations.findById(id).orElseThrow();
+        assertThat(pending.step().name()).isEqualTo(failedAt);
+        assertThat(pending.status()).isEqualTo(OperationStatus.REQUIRES_REVIEW);
+
+        when(gateway.findRunningVncEndpoint(name)).thenReturn(Optional.empty())
+                .thenThrow(new ExternalOperationException("QUERY_VM_VNC", ExternalOperationException.Outcome.UNKNOWN,
+                        "endpoint unavailable"))
+                .thenReturn(Optional.of("x".repeat(300)), Optional.of("localhost:5902"));
+        var review = post("/api/operations/{id}/review-start", id).with(user(actor(7))).with(csrf());
+        mvc.perform(review).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
+        mvc.perform(review).andExpect(status().isServiceUnavailable());
+        assertThatThrownBy(() -> vmAppService.reviewStart(7, id))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        assertThat(operations.findById(id)).contains(pending);
+        assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=?", Integer.class, vm)).isZero();
+        assertThat(admissions.tryAdmit(pool, newOperation())).isFalse();
+        assertThat(rows(pool)).hasSize(3);
+
+        mvc.perform(review).andExpect(status().isOk()).andExpect(jsonPath("$.operationId").value(id))
+                .andExpect(jsonPath("$.status").value("SUCCEEDED"));
+        assertThat(jdbc.queryForObject("SELECT vm_vnc FROM vm WHERE vm_id=? AND vm_status=1", String.class, vm))
+                .isEqualTo("localhost:5902");
+        assertThat(admissions.tryAdmit(pool, newOperation())).isTrue();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM image_occupancy WHERE vm_id=? AND holder_id=?",
+                Integer.class, vm, id)).isEqualTo(3);
+        assertThat(rows(pool)).containsExactly(pool + ":READ", (pool + 1) + ":READ", (pool + 2) + ":WRITE");
+        verify(gateway).startVm(name);
+    }
+
     @Test
     void destroyAdmissionCapturesCurrentStartHolderAndKeepsTheEntireChain() {
         seedTree(900);

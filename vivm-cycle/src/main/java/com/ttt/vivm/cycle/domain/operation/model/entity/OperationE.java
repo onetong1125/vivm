@@ -74,8 +74,7 @@ public record OperationE(
   }
 
   public boolean awaitsStartReview() {
-    return operationType == OperationType.START_VM && status == OperationStatus.REQUIRES_REVIEW
-        && step == OperationStep.REMOTE_EXECUTING;
+    return awaitsVmReview(OperationType.START_VM);
   }
 
   public OperationE confirmStartRunning(LocalDateTime completedAt) {
@@ -87,7 +86,11 @@ public record OperationE(
   }
 
   public boolean awaitsDestroyReview() {
-    return operationType == OperationType.DESTROY_VM && status == OperationStatus.REQUIRES_REVIEW
+    return awaitsVmReview(OperationType.DESTROY_VM);
+  }
+
+  private boolean awaitsVmReview(OperationType type) {
+    return operationType == type && status == OperationStatus.REQUIRES_REVIEW
         && (step == OperationStep.REMOTE_EXECUTING || step == OperationStep.REMOTE_SUCCEEDED
             || step == OperationStep.METADATA_UPDATING);
   }
