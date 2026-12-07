@@ -102,7 +102,7 @@ public class VmAppServiceImpl implements VmAppService {
     public Optional<OperationE> retryDestroy(int actorId, String operationId, long expectedVersion) {
         DestroyTarget target = authorizedDestroyTarget(actorId, operationId);
         OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
-        if (task.version() != expectedVersion || !task.awaitsDestroyReview()) {
+        if (task.version() != expectedVersion || !task.canRetryDestroy()) {
             return Optional.empty();
         }
         OperationE attempt = task.beginDestroyRetry();

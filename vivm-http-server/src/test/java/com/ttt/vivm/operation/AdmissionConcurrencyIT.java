@@ -755,6 +755,60 @@ class AdmissionConcurrencyIT {
         assertThat(vmAppService.reviewDestroy(7, id).orElseThrow().status()).isEqualTo(OperationStatus.SUCCEEDED);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"REMOTE_SUCCEEDED", "METADATA_UPDATING"})
+    void reviewCompletesConfirmedStopAfterMetadataWriteRecovers(String failedAt) throws Exception {
+        boolean enteringMetadata = failedAt.equals("REMOTE_SUCCEEDED");
+        int vm = enteringMetadata ? 230 : 231;
+        int pool = vm * 10;
+        String name = "vm-" + vm;
+        seedTree(pool);
+        bindVm(vm, pool + 2);
+        startRunningVm(vm);
+        when(gateway.forceStopVm(name)).thenReturn(true);
+
+        // Block the transition into metadata update or its final commit; keep rejecting completion during review.
+        jdbc.execute("""
+                CREATE TRIGGER reject_destroy_metadata BEFORE UPDATE ON operation_task FOR EACH ROW
+                BEGIN IF OLD.operation_type = 'DESTROY_VM' AND OLD.resource_id = '%d'
+                    AND NEW.step = 'METADATA_UPDATING' AND (NEW.status = 'SUCCEEDED' OR (NEW.status = 'RUNNING' AND %s))
+                    THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'metadata write unavailable'; END IF; END
+                """.formatted(vm, enteringMetadata));
+        String id;
+        try {
+            var initial = mvc.perform(post("/api/vms/{name}/destroy", name).with(user(actor(7))).with(csrf()))
+                    .andExpect(status().isInternalServerError()).andReturn().getResponse();
+            id = JsonPath.read(initial.getContentAsString(), "$.operationId");
+            OperationE pending = operations.findById(id).orElseThrow();
+            assertThat(pending.step().name()).isEqualTo(failedAt);
+            assertThat(pending.status()).isEqualTo(OperationStatus.REQUIRES_REVIEW);
+            mvc.perform(post("/api/operations/{id}/retry-destroy", id).with(user(actor(7))).with(csrf())
+                            .param("version", Long.toString(pending.version())))
+                    .andExpect(status().isConflict());
+
+            var review = post("/api/operations/{id}/review-destroy", id).with(user(actor(7))).with(csrf());
+            when(gateway.isVmStopped(name)).thenReturn(false).thenThrow(new ExternalOperationException(
+                    "QUERY_VM_STATE", ExternalOperationException.Outcome.UNKNOWN, "query unavailable")).thenReturn(true);
+            mvc.perform(review).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
+            mvc.perform(review).andExpect(status().isServiceUnavailable());
+            assertThatThrownBy(() -> vmAppService.reviewDestroy(7, id))
+                    .isInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThat(operations.findById(id)).contains(pending);
+            assertThat(rows(pool)).hasSize(3);
+            assertThat(admissions.tryAdmit(pool, newOperation())).isFalse();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_destroy_metadata");
+        }
+
+        mvc.perform(post("/api/operations/{id}/review-destroy", id).with(user(actor(7))).with(csrf()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.operationId").value(id))
+                .andExpect(jsonPath("$.status").value("SUCCEEDED"));
+        assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=?", Integer.class, vm)).isZero();
+        assertThat(rows(pool)).isEmpty();
+        startRunningVm(vm);
+        verify(gateway).forceStopVm(name);
+    }
+
     @Test
     void oneExplicitRetryOwnsTheOriginalReservationUntilStopIsConfirmed() throws Exception {
         seedTree(2200);
