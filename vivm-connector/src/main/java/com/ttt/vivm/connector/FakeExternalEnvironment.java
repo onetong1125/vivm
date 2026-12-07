@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -119,12 +120,22 @@ public class FakeExternalEnvironment implements ImageStorageGateway, Virtualizat
 
     @Override
     public boolean isVmStopped(String vmName) {
+        return !requiredVm(vmName).running();
+    }
+
+    @Override
+    public Optional<String> findRunningVncEndpoint(String vmName) {
+        VirtualMachineRuntime runtime = requiredVm(vmName);
+        return runtime.running() ? Optional.of(runtime.vncEndpoint()) : Optional.empty();
+    }
+
+    private VirtualMachineRuntime requiredVm(String vmName) {
         VirtualMachineRuntime runtime = virtualMachines.get(vmName);
         if (runtime == null) {
             throw new ExternalOperationException("QUERY_VM_STATE", ExternalOperationException.Outcome.UNKNOWN,
                     "VM does not exist: " + vmName);
         }
-        return !runtime.running();
+        return runtime;
     }
 
     @Override

@@ -16,6 +16,7 @@ import org.xml.sax.InputSource;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.StringReader;
+import java.util.Optional;
 
 @Component
 @Profile("real")
@@ -66,6 +67,24 @@ final class LibvirtVirtualizationAdapter implements VirtualizationGateway {
             return libvirt.get().domainLookupByName(vmName).isActive() == 0;
         } catch (LibvirtException error) {
             throw unknown("QUERY_VM_STATE", error);
+        }
+    }
+
+    @Override
+    public Optional<String> findRunningVncEndpoint(String vmName) {
+        if (isVmStopped(vmName)) {
+            return Optional.empty();
+        }
+        try {
+            String endpoint = vncEndpoint(vmName);
+            if (endpoint == null) {
+                throw new ExternalOperationException("QUERY_VM_VNC", ExternalOperationException.Outcome.UNKNOWN,
+                        "No VNC endpoint reported for " + vmName);
+            }
+            return Optional.of(endpoint);
+        } catch (NumberFormatException error) {
+            throw new ExternalOperationException("QUERY_VM_VNC", ExternalOperationException.Outcome.UNKNOWN,
+                    "Invalid VNC display for " + vmName, error);
         }
     }
 

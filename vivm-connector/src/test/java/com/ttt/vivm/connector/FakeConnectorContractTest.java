@@ -66,6 +66,18 @@ class FakeConnectorContractTest {
     }
 
     @Test
+    void readsTheRunningVncEndpointAfterTheStartResponseIsLost() {
+        FakeExternalEnvironment environment = new FakeExternalEnvironment();
+        var vm = environment.createCloneVm("vm-a", "/images/a.qcow2");
+        environment.forceStopVm("vm-a");
+        assertThat(environment.findRunningVncEndpoint("vm-a")).isEmpty();
+        environment.loseResponseAfterNext(FakeExternalOperation.START_VM);
+        assertThatThrownBy(() -> environment.startVm("vm-a")).isInstanceOf(ExternalOperationException.class);
+        assertThat(environment.findRunningVncEndpoint("vm-a")).contains(vm.vncEndpoint());
+        assertThatThrownBy(() -> environment.findRunningVncEndpoint("missing")).isInstanceOf(ExternalOperationException.class);
+    }
+
+    @Test
     void shouldAllowAControlledBlockingWindow() throws Exception {
         FakeExternalEnvironment environment = new FakeExternalEnvironment();
         FakeExternalEnvironment.BlockedOperation blocked = environment.blockNext(
