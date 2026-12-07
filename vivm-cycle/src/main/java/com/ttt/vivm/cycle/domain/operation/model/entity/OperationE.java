@@ -73,6 +73,19 @@ public record OperationE(
         createdAt, startedAt, finishedAt, version + 1);
   }
 
+  public boolean awaitsStartReview() {
+    return operationType == OperationType.START_VM && status == OperationStatus.REQUIRES_REVIEW
+        && step == OperationStep.REMOTE_EXECUTING;
+  }
+
+  public OperationE confirmStartRunning(LocalDateTime completedAt) {
+    if (!awaitsStartReview()) {
+      throw new IllegalStateException("Cannot confirm start " + id + " from " + status + "/" + step);
+    }
+    return new OperationE(id, actorId, operationType, OperationStatus.SUCCEEDED, OperationStep.METADATA_UPDATING,
+        createdAt, startedAt, completedAt, version + 1);
+  }
+
   public boolean awaitsDestroyReview() {
     return operationType == OperationType.DESTROY_VM && status == OperationStatus.REQUIRES_REVIEW
         && (step == OperationStep.REMOTE_EXECUTING || step == OperationStep.REMOTE_SUCCEEDED

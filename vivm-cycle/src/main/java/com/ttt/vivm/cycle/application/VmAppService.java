@@ -7,6 +7,8 @@ public interface VmAppService {
     /** Empty means admission was refused and no operation was created. */
     Optional<OperationE> startVm(int actorId, String vmName);
 
+    Optional<OperationE> reviewStart(int actorId, String operationId);
+
     Optional<OperationE> destroyVm(int actorId, String vmName);
 
     /** Empty means the operation is outside the manual review step. */

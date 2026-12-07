@@ -1,6 +1,7 @@
 package com.ttt.vivm.dao.operation.mapper;
 
-import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.DestroyTarget;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
+import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.VmOperationTarget;
 import java.util.Optional;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Param;
@@ -17,9 +18,10 @@ public interface VmLifecycleMapper {
             JOIN vm v ON v.vm_id = CAST(t.resource_id AS SIGNED)
             JOIN img_vm iv ON iv.vm_id = v.vm_id
             JOIN img_pool ip ON ip.img_id = iv.img_id
-            WHERE t.id = #{id} AND t.actor_id = #{actorId} AND t.operation_type = 'DESTROY_VM'
+            WHERE t.id = #{id} AND t.actor_id = #{actorId} AND t.operation_type = #{type}
             """)
-    Optional<DestroyTarget> findDestroyTarget(@Param("id") String operationId, @Param("actorId") int actorId);
+    Optional<VmOperationTarget> findVmOperationTarget(@Param("id") String operationId, @Param("actorId") int actorId,
+                                                       @Param("type") OperationType type);
 
     @Update("UPDATE vm SET vm_status = 1, vm_vnc = #{vnc} WHERE vm_id = #{id}")
     int markRunning(@Param("id") int id, @Param("vnc") String vnc);

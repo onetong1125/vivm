@@ -29,9 +29,9 @@ public class VmLifecycleRepositoryImpl implements VmLifecycleRepository {
     }
 
     @Override
-    public Optional<DestroyTarget> findAuthorizedDestroyTarget(String operationId, int actorId) {
-        return mapper.findDestroyTarget(operationId, actorId).filter(target ->
-                permissions.canOperateVm(actorId, target.vmId(), target.poolId(), OperationType.DESTROY_VM));
+    public Optional<VmOperationTarget> findAuthorizedVmOperationTarget(String operationId, int actorId, OperationType type) {
+        return mapper.findVmOperationTarget(operationId, actorId, type).filter(target ->
+                permissions.canOperateVm(actorId, target.vmId(), target.poolId(), type));
     }
 
     @Override

@@ -4,7 +4,7 @@ import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
-import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.DestroyTarget;
+import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.VmOperationTarget;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository;
@@ -60,6 +60,34 @@ public class VmAppServiceImpl implements VmAppService {
     }
 
     @Override
+    public Optional<OperationE> reviewStart(int actorId, String operationId) {
+        VmOperationTarget target = authorizedVmOperationTarget(actorId, operationId, OperationType.START_VM);
+        OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
+        if (task.status() == OperationStatus.SUCCEEDED) {
+            return Optional.of(task);
+        }
+        if (!task.awaitsStartReview()) {
+            return Optional.empty();
+        }
+        Optional<String> vnc = gateway.findRunningVncEndpoint(target.vmName());
+        if (vnc.isEmpty()) {
+            return Optional.of(task);
+        }
+        OperationE completed = task.confirmStartRunning(LocalDateTime.now());
+        try {
+            vms.completeStart(target.vmId(), vnc.get(), task, completed);
+        } catch (ConcurrentModificationException conflict) {
+            return completedByConcurrentReview(operationId, actorId);
+        }
+        return Optional.of(completed);
+    }
+
+    private Optional<OperationE> completedByConcurrentReview(String operationId, int actorId) {
+        return operations.findByIdAndActorId(operationId, actorId)
+                .filter(task -> task.status() == OperationStatus.SUCCEEDED);
+    }
+
+    @Override
     public Optional<OperationE> destroyVm(int actorId, String vmName) {
         int vmId = findVmId(vmName);
         OperationE task = newTask(actorId, OperationType.DESTROY_VM);
@@ -73,7 +101,7 @@ public class VmAppServiceImpl implements VmAppService {
 
     @Override
     public Optional<OperationE> reviewDestroy(int actorId, String operationId) {
-        DestroyTarget target = authorizedDestroyTarget(actorId, operationId);
+        VmOperationTarget target = authorizedVmOperationTarget(actorId, operationId, OperationType.DESTROY_VM);
         OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
         if (task.status() == OperationStatus.SUCCEEDED) {
             return Optional.of(task);
@@ -88,19 +116,14 @@ public class VmAppServiceImpl implements VmAppService {
         try {
             vms.completeDestroy(target.vmId(), target.startHolder(), task, completed);
         } catch (ConcurrentModificationException conflict) {
-            // A concurrent review may already have committed this confirmation.
-            OperationE current = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
-            if (current.status() == OperationStatus.SUCCEEDED) {
-                return Optional.of(current);
-            }
-            return Optional.empty();
+            return completedByConcurrentReview(operationId, actorId);
         }
         return Optional.of(completed);
     }
 
     @Override
     public Optional<OperationE> retryDestroy(int actorId, String operationId, long expectedVersion) {
-        DestroyTarget target = authorizedDestroyTarget(actorId, operationId);
+        VmOperationTarget target = authorizedVmOperationTarget(actorId, operationId, OperationType.DESTROY_VM);
         OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
         if (task.version() != expectedVersion || !task.canRetryDestroy()) {
             return Optional.empty();
@@ -123,8 +146,8 @@ public class VmAppServiceImpl implements VmAppService {
         }
     }
 
-    private DestroyTarget authorizedDestroyTarget(int actorId, String operationId) {
-        return vms.findAuthorizedDestroyTarget(operationId, actorId)
+    private VmOperationTarget authorizedVmOperationTarget(int actorId, String operationId, OperationType type) {
+        return vms.findAuthorizedVmOperationTarget(operationId, actorId, type)
                 .orElseThrow(() -> new NoSuchElementException("Operation unavailable"));
     }
 

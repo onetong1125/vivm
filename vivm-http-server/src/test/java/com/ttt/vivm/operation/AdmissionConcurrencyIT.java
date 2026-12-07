@@ -17,6 +17,7 @@ import com.ttt.vivm.support.MySqlIntegrationSupport;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -344,6 +345,76 @@ class AdmissionConcurrencyIT {
                         .orElseThrow().status()).isEqualTo(OperationStatus.REQUIRES_REVIEW));
         assertThat(rows(830)).hasSize(3);
         assertThat(admissions.tryAdmit(830, newOperation())).isFalse();
+    }
+
+    @Test
+    void startReviewChecksPermissionAndRetainsBothReservationsWithoutRunningEvidence() throws Exception {
+        seedTree(2400);
+        bindVm(240, 2402);
+        String id = pendingStart("vm-240");
+        String endpoint = "/api/operations/{id}/review-start";
+        jdbc.update("INSERT INTO user_vm (user_id, vm_id) VALUES (8, 240)");
+        jdbc.update("DELETE FROM user_vm WHERE user_id=7 AND vm_id=240");
+        for (int actorId : List.of(7, 8)) {
+            mvc.perform(post(endpoint, id).with(user(actor(actorId))).with(csrf())).andExpect(status().isNotFound());
+        }
+        verify(gateway, never()).findRunningVncEndpoint("vm-240");
+
+        jdbc.update("INSERT INTO pool_permission (user_id,pool_id,permission) VALUES (7,2400,'START_VM')");
+        when(gateway.findRunningVncEndpoint("vm-240")).thenReturn(Optional.empty())
+                .thenThrow(new ExternalOperationException("QUERY_VM_VNC", ExternalOperationException.Outcome.UNKNOWN,
+                        "VNC unavailable"));
+        var request = post(endpoint, id).with(user(actor(7))).with(csrf());
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
+        mvc.perform(request).andExpect(status().isServiceUnavailable());
+        assertThat(operations.findById(id).orElseThrow().status()).isEqualTo(OperationStatus.REQUIRES_REVIEW);
+        assertThat(admissions.tryAdmit(2400, newOperation())).isFalse();
+        assertThat(rows(2400)).containsExactly("2400:READ", "2401:READ", "2402:WRITE");
+        verify(gateway).startVm("vm-240");
+    }
+
+    @Test
+    void concurrentStartReviewsCompleteOnceAndKeepTheRunningVmChain() throws Exception {
+        seedTree(2410);
+        bindVm(241, 2412);
+        String id = pendingStart("vm-241");
+        long version = operations.findById(id).orElseThrow().version();
+        var bothPending = new CyclicBarrier(2);
+        when(gateway.findRunningVncEndpoint("vm-241")).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            bothPending.await(5, TimeUnit.SECONDS);
+            return Optional.of("localhost:5902");
+        });
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> vmAppService.reviewStart(7, id).orElseThrow());
+            var second = workers.submit(() -> vmAppService.reviewStart(7, id).orElseThrow());
+            for (var result : List.of(first, second)) {
+                OperationE completed = result.get(10, TimeUnit.SECONDS);
+                assertThat(completed.status()).isEqualTo(OperationStatus.SUCCEEDED);
+                assertThat(completed.version()).isEqualTo(version + 1);
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        mvc.perform(post("/api/operations/{id}/review-start", id).with(user(actor(7))).with(csrf()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SUCCEEDED"));
+        assertThat(jdbc.queryForObject("SELECT vm_vnc FROM vm WHERE vm_id=241 AND vm_status=1", String.class))
+                .isEqualTo("localhost:5902");
+        assertThat(rows(2410)).containsExactly("2410:READ", "2411:READ", "2412:WRITE");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM image_occupancy WHERE vm_id=241 AND holder_id=?",
+                Integer.class, id)).isEqualTo(3);
+        assertThat(admissions.tryAdmit(2410, newOperation())).isTrue();
+        verify(gateway, org.mockito.Mockito.times(2)).findRunningVncEndpoint("vm-241");
+        verify(gateway).startVm("vm-241");
+    }
+
+    private String pendingStart(String name) throws Exception {
+        when(gateway.startVm(name)).thenThrow(new ExternalOperationException(
+                "START_VM", ExternalOperationException.Outcome.UNKNOWN, "start response lost"));
+        var response = mvc.perform(post("/api/vms/{name}/start", name).with(user(actor(7))).with(csrf()))
+                .andExpect(status().isInternalServerError()).andReturn().getResponse();
+        return JsonPath.read(response.getContentAsString(), "$.operationId");
     }
 
     @Test

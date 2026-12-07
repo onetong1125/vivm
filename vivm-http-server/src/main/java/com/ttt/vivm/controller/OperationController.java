@@ -29,6 +29,21 @@ public class OperationController {
         this.operations = operations;
     }
 
+    @PostMapping("/{id}/review-start")
+    public ResponseEntity<?> reviewStart(@PathVariable String id, @AuthenticationPrincipal User actor) {
+        try {
+            var result = vms.reviewStart(actor.getUserId(), id);
+            if (result.isEmpty()) {
+                return ResponseEntity.status(409).body(Map.of("message", "Operation is not awaiting start review"));
+            }
+            return ResponseEntity.ok(new OperationViewDTO(result.get()));
+        } catch (NoSuchElementException unavailable) {
+            return ResponseEntity.notFound().build();
+        } catch (ExternalOperationException unavailable) {
+            return ResponseEntity.status(503).body(Map.of("operationId", id, "message", "Unable to confirm VM runtime"));
+        }
+    }
+
     @PostMapping("/{id}/review-destroy")
     public ResponseEntity<?> reviewDestroy(@PathVariable String id, @AuthenticationPrincipal User actor) {
         try {
