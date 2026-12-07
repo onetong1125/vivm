@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -1151,6 +1152,12 @@ class AdmissionConcurrencyIT {
                 .param("vmName", "retry-template").param("size", "1").param("isoFileName", "test.iso");
         assertOperation(mvc.perform(request).andExpect(status().isInternalServerError()), actor(7), "CREATE_MODEL_VM", "FAILED");
         assertOperation(mvc.perform(request).andExpect(status().isOk()), actor(7), "CREATE_MODEL_VM", "SUCCEEDED");
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM vm v JOIN user_vm u ON u.vm_id=v.vm_id JOIN img_vm iv ON iv.vm_id=v.vm_id
+                JOIN image_occupancy o ON o.vm_id=v.vm_id AND o.image_id=iv.img_id
+                WHERE v.vm_name='retry-template' AND v.vm_type=0 AND v.vm_status=1 AND u.user_id=7
+                  AND v.vm_uuid='test-model' AND v.vm_size=1024 AND o.mode='WRITE'
+                """, Integer.class)).isOne();
         when(gateway.forceStopVm("retry-template")).thenReturn(true);
         assertThat(vmAppService.destroyVm(7, "retry-template")).isPresent();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE resource_name='retry-template'",
@@ -1206,11 +1213,77 @@ class AdmissionConcurrencyIT {
                 SELECT COUNT(*) FROM image_occupancy o JOIN vm v ON v.vm_id = o.vm_id
                 WHERE v.vm_name = 'running-clone' AND o.holder_id = ?
                 """, Integer.class, id)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM vm v JOIN user_vm u ON u.vm_id=v.vm_id JOIN img_vm iv ON iv.vm_id=v.vm_id
+                WHERE v.vm_name='running-clone' AND v.vm_type=1 AND v.vm_status=1 AND u.user_id=7 AND iv.img_id=1302
+                """, Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM pool_admission WHERE operation_id=?", Integer.class, id)).isZero();
         assertThat(vmAppService.startVm(7, "vm-131")).isEmpty();
         verify(gateway, never()).startVm("vm-131");
         when(gateway.forceStopVm("running-clone")).thenReturn(true);
         assertThat(vmAppService.destroyVm(7, "running-clone")).isPresent();
         assertThat(rows(1300)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void lastCreationWriteRollsBackVmAndLinksButKeepsOriginalReservation(boolean template) throws Exception {
+        String name = template ? "atomic-model" : "atomic-clone";
+        var request = post(template ? "/api/vms/createModel" : "/api/vms/createClone")
+                .with(user(actor(7))).with(csrf()).param("vmName", name);
+        var runtime = new VirtualizationGateway.VirtualMachineRuntime(true, 1024, "mac", "host:5900", name);
+        Answer<VirtualizationGateway.VirtualMachineRuntime> create = call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return runtime;
+        };
+        if (template) {
+            request.param("size", "1").param("isoFileName", "test.iso");
+            when(gateway.createBaseImage(name, name, 1)).thenReturn(new StoredImage(1024, "/images/atomic"));
+            when(gateway.createModelVm(name, "/images/atomic", "/home/xuyitong/isoFile/test.iso")).thenAnswer(create);
+        } else {
+            seedTree(2600);
+            jdbc.update("UPDATE img SET img_size=1, status=1, vm_img_path='/images/atomic' WHERE img_id=2602");
+            request.param("imgId", "2602");
+            when(gateway.createCloneVm(name, "/images/atomic")).thenAnswer(create);
+        }
+
+        int userLinks = jdbc.queryForObject("SELECT COUNT(*) FROM user_vm", Integer.class);
+        int imageLinks = jdbc.queryForObject("SELECT COUNT(*) FROM img_vm", Integer.class);
+        // Abort the last reservation release after the new VM ID has been bound to the image chain.
+        jdbc.execute(template ? """
+                CREATE TRIGGER reject_creation_release BEFORE DELETE ON creation_name_reservation FOR EACH ROW
+                BEGIN IF OLD.resource_name = 'atomic-model' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'release failed'; END IF; END
+                """ : """
+                CREATE TRIGGER reject_creation_release BEFORE DELETE ON pool_admission FOR EACH ROW
+                BEGIN IF OLD.pool_id = 2600 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'release failed'; END IF; END
+                """);
+        ResultActions response;
+        try {
+            response = mvc.perform(request).andExpect(status().isInternalServerError());
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_creation_release");
+        }
+        assertOperation(response, actor(7), template ? "CREATE_MODEL_VM" : "CREATE_CLONE_VM", "REQUIRES_REVIEW");
+        String id = JsonPath.read(response.andReturn().getResponse().getContentAsString(), "$.operationId");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vm WHERE vm_name=?", Integer.class, name)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM user_vm", Integer.class)).isEqualTo(userLinks);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM img_vm", Integer.class)).isEqualTo(imageLinks);
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM image_occupancy WHERE holder_id=? AND vm_id IS NULL
+                """, Integer.class, id)).isEqualTo(template ? 1 : 3);
+        assertThat(jdbc.queryForObject("""
+                SELECT i.status FROM img i JOIN image_occupancy o ON o.image_id=i.img_id
+                WHERE o.holder_id=? AND o.mode='WRITE'
+                """, Integer.class, id)).isOne();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM creation_name_reservation WHERE operation_id=?",
+                Integer.class, id)).isEqualTo(template ? 2 : 1);
+        if (template) {
+            verify(gateway).createModelVm(name, "/images/atomic", "/home/xuyitong/isoFile/test.iso");
+        } else {
+            assertThat(jdbc.queryForObject("SELECT operation_id FROM pool_admission WHERE pool_id=2600", String.class))
+                    .isEqualTo(id);
+            verify(gateway).createCloneVm(name, "/images/atomic");
+        }
     }
 
     @Test

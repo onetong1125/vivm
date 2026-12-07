@@ -6,6 +6,7 @@ import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
+import com.ttt.vivm.cycle.port.VirtualizationGateway.VirtualMachineRuntime;
 import com.ttt.vivm.dao.operation.assembler.OperationAssembler;
 import com.ttt.vivm.dao.operation.mapper.CreationNameMapper;
 import com.ttt.vivm.dao.operation.mapper.VmLifecycleMapper;
@@ -13,6 +14,7 @@ import com.ttt.vivm.dao.operation.mapper.OperationMapper;
 import com.ttt.vivm.dao.operation.mapper.PoolAdmissionMapper;
 import com.ttt.vivm.dao.operation.mapper.VmPermissionMapper;
 import com.ttt.vivm.dao.operation.record.OperationRecord;
+import com.ttt.vivm.dao.operation.record.VmRecord;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import org.springframework.dao.DataRetrievalFailureException;
@@ -122,7 +124,33 @@ public class PoolAdmissionRepositoryImpl implements PoolAdmissionRepository {
 
     @Override
     @Transactional("jdbcTransactionManager")
-    public void finishVmCreation(OperationE expected, OperationE result, Integer runningVmId) {
+    public void completeVmCreation(OperationE expected, OperationE completed, String name, int imageId,
+                                   VirtualMachineRuntime runtime) {
+        VmRecord vm = new VmRecord();
+        vm.vmName = name;
+        vm.vmType = expected.operationType() == OperationType.CREATE_MODEL_VM ? 0 : 1;
+        vm.vmStatus = runtime.running() ? 1 : 0;
+        vm.vmCreateTime = completed.finishedAt();
+        vm.vmSize = runtime.diskCapacityBytes();
+        vm.vmMac = runtime.macAddress();
+        vm.vmVnc = runtime.vncEndpoint();
+        vm.vmUuid = runtime.uuid();
+        lifecycle.insert(vm);
+        lifecycle.linkUser(expected.actorId(), vm.vmId);
+        lifecycle.linkImage(imageId, vm.vmId);
+        if (runtime.running()) {
+            lifecycle.markLegacyImageLocked(expected.id());
+        }
+        finishVmCreation(expected, completed, runtime.running() ? vm.vmId : null);
+    }
+
+    @Override
+    @Transactional("jdbcTransactionManager")
+    public void recordRejectedVmCreation(OperationE expected, OperationE result) {
+        finishVmCreation(expected, result, null);
+    }
+
+    private void finishVmCreation(OperationE expected, OperationE result, Integer runningVmId) {
         tasks.update(expected, result);
         if (runningVmId == null) {
             lifecycle.releaseCreationOccupancy(expected.id());

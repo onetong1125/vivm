@@ -1,6 +1,7 @@
 package com.ttt.vivm.cycle.domain.operation.repo;
 
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
+import com.ttt.vivm.cycle.port.VirtualizationGateway.VirtualMachineRuntime;
 import java.util.Optional;
 
 public interface PoolAdmissionRepository {
@@ -18,8 +19,10 @@ public interface PoolAdmissionRepository {
 
     void reserveCreationChain(int imageId, OperationE task);
 
-    /** Settle occupancy after a known VM outcome; a null ID means no running VM to bind. */
-    void finishVmCreation(OperationE expected, OperationE result, Integer runningVmId);
+    void completeVmCreation(OperationE expected, OperationE completed, String name, int imageId,
+                            VirtualMachineRuntime runtime);
+
+    void recordRejectedVmCreation(OperationE expected, OperationE result);
 
     class CreationConflict extends RuntimeException {
         public CreationConflict(String message) {

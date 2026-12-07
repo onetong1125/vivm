@@ -1,14 +1,23 @@
 package com.ttt.vivm.dao.operation.mapper;
 
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
 import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.VmOperationTarget;
+import com.ttt.vivm.dao.operation.record.VmRecord;
 import java.util.Optional;
 import org.apache.ibatis.annotations.Delete;
+import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
-public interface VmLifecycleMapper {
+public interface VmLifecycleMapper extends BaseMapper<VmRecord> {
+    @Insert("INSERT INTO user_vm (user_id, vm_id) VALUES (#{userId}, #{vmId})")
+    void linkUser(@Param("userId") int userId, @Param("vmId") int vmId);
+
+    @Insert("INSERT INTO img_vm (img_id, vm_id) VALUES (#{imageId}, #{vmId})")
+    void linkImage(@Param("imageId") int imageId, @Param("vmId") int vmId);
+
     @Select("SELECT vm_id FROM vm WHERE vm_name = #{name}")
     Optional<Integer> findVmId(@Param("name") String name);
 

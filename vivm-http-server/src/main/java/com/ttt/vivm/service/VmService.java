@@ -82,14 +82,14 @@ public class VmService {
         admissions.admitVmCreation(name, imageId, task);
         try {
             OperationE executing = operations.update(task, task.beginRemoteExecution());
-            executeCreation(name, actor, type, resolveImage, defineVm, executing);
+            executeCreation(name, type, resolveImage, defineVm, executing);
             return task.id();
         } catch (DataAccessException | TransactionException | ConcurrentModificationException error) {
             throw new VmOperationFailure(task, error);
         }
     }
 
-    private void executeCreation(String name, User actor, OperationType type, Supplier<Img> resolveImage,
+    private void executeCreation(String name, OperationType type, Supplier<Img> resolveImage,
                                  Function<Img, VirtualizationGateway.VirtualMachineRuntime> defineVm, OperationE executing) {
         Img img;
         VirtualizationGateway.VirtualMachineRuntime runtime;
@@ -110,7 +110,7 @@ public class VmService {
                 // A rejected template VM leaves its already-created pool and base image for review.
                 OperationE result = type == OperationType.CREATE_MODEL_VM && vmRejected
                         ? executing.requireReview() : executing.failRemoteExecution(LocalDateTime.now());
-                admissions.finishVmCreation(executing, result, null);
+                admissions.recordRejectedVmCreation(executing, result);
                 throw new VmOperationFailure(result, external);
             }
             throw new VmOperationFailure(operations.update(executing, executing.requireReview()), external);
@@ -122,48 +122,10 @@ public class VmService {
         try {
             current = operations.update(current, current.markRemoteSucceeded());
             current = operations.update(current, current.beginMetadataUpdate());
-            int vmId = saveCreatedVm(name, type, img, runtime, actor);
-            admissions.finishVmCreation(current, current.succeed(LocalDateTime.now()), runtime.running() ? vmId : null);
-        } catch (DataAccessException error) {
+            admissions.completeVmCreation(current, current.succeed(LocalDateTime.now()), name, img.getImgId(), runtime);
+        } catch (DataAccessException | TransactionException error) {
             throw new VmOperationFailure(operations.update(current, current.requireReview()), error);
         }
-    }
-
-    private int saveCreatedVm(String vmName, OperationType type, Img img,
-                               VirtualizationGateway.VirtualMachineRuntime runtime, User currentUser) {
-        // 保存虚拟机元数据到数据库
-        Vm vm = new Vm();
-        vm.setVmName(vmName);
-        vm.setVmType(type == OperationType.CREATE_MODEL_VM ? Vm.MODEL_VM_TYPE : Vm.CLONE_VM_TYPE);
-        vm.setVmStatus(runtime.running() ? Vm.RUNNING_STATUS : Vm.STOPPED_STATUS);
-        vm.setVmCreateTime(LocalDateTime.now());
-        vm.setVmSize(runtime.diskCapacityBytes());
-        vm.setVmMac(runtime.macAddress());
-        vm.setVmVnc(runtime.vncEndpoint());
-        vm.setVmUuid(runtime.uuid());
-        vmRepository.save(vm);
-
-        // 保存用户和虚拟机的关系数据到数据库
-        UserVmId userVmId = new UserVmId(currentUser.getUserId(), vm.getVmId());
-        UserVm userVm = new UserVm();
-        userVm.setId(userVmId);
-        userVm.setUser(currentUser);
-        userVm.setVm(vm);
-        userVmRepository.save(userVm);
-
-        // 保存虚拟机和虚拟镜像的关系到数据库
-        ImgVmId imgVmId = new ImgVmId(img.getImgId(), vm.getVmId());
-        ImgVm imgVm = new ImgVm();
-        imgVm.setId(imgVmId);
-        imgVm.setImg(img);
-        imgVm.setVm(vm);
-        imgVmRepository.save(imgVm);
-
-        // 如果虚拟机在运行，锁定虚拟镜像
-        if (runtime.running()) {
-            imageService.lockImageById(img.getImgId());
-        }
-        return vm.getVmId();
     }
 
     // --------------------------------操作虚拟机-----------------------------------
