@@ -1,6 +1,12 @@
 package com.ttt.vivm.controller;
 
 import com.ttt.vivm.cycle.application.OperationAppService;
+import com.ttt.vivm.cycle.application.VmAppService;
+import com.ttt.vivm.cycle.port.ExternalOperationException;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import org.springframework.web.bind.annotation.PostMapping;
 import com.ttt.vivm.dto.OperationViewDTO;
 import com.ttt.vivm.model.User;
 import org.springframework.http.ResponseEntity;
@@ -15,8 +21,28 @@ import org.springframework.web.bind.annotation.RestController;
 public class OperationController {
     private final OperationAppService operations;
 
-    public OperationController(OperationAppService operations) {
+    private final VmAppService vms;
+
+    public OperationController(OperationAppService operations, VmAppService vms) {
+        this.vms = vms;
         this.operations = operations;
+    }
+
+    @PostMapping("/{id}/review-destroy")
+    public ResponseEntity<?> reviewDestroy(@PathVariable String id, @AuthenticationPrincipal User actor) {
+        try {
+            var result = vms.reviewDestroy(actor.getUserId(), id);
+            if (result.isEmpty()) {
+                return ResponseEntity.status(409).body(Map.of("message", "Operation is not awaiting destroy review"));
+            }
+            var task = result.get();
+            return ResponseEntity.ok(Map.of("operationId", id, "status", task.status(),
+                    "message", task.status() == OperationStatus.SUCCEEDED ? "VM stop confirmed" : "VM still active"));
+        } catch (NoSuchElementException unavailable) {
+            return ResponseEntity.notFound().build();
+        } catch (ExternalOperationException unavailable) {
+            return ResponseEntity.status(503).body(Map.of("operationId", id, "message", "Unable to confirm VM state"));
+        }
     }
 
     @GetMapping("/{id}")

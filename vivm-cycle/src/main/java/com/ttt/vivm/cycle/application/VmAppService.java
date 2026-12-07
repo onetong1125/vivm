@@ -9,6 +9,9 @@ public interface VmAppService {
 
     Optional<OperationE> destroyVm(int actorId, String vmName);
 
+    /** Empty means the operation is outside the manual review step. */
+    Optional<OperationE> reviewDestroy(int actorId, String operationId);
+
     class StartFailure extends VmOperationFailure {
         public StartFailure(OperationE operation, RuntimeException cause) {
             super(operation, cause);

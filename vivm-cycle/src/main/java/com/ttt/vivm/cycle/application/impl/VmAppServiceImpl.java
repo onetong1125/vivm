@@ -3,6 +3,9 @@ package com.ttt.vivm.cycle.application.impl;
 import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStep;
+import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
+import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.DestroyTarget;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.operation.repo.PoolAdmissionRepository;
 import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository;
@@ -67,6 +70,34 @@ public class VmAppServiceImpl implements VmAppService {
         }
 
         return executeAdmitted(task, executing -> destroy(vmId, vmName, startHolder.get(), executing));
+    }
+
+    @Override
+    public Optional<OperationE> reviewDestroy(int actorId, String operationId) {
+        DestroyTarget target = vms.findAuthorizedDestroyTarget(operationId, actorId)
+                .orElseThrow(() -> new NoSuchElementException("Operation unavailable"));
+        OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
+        if (task.status() == OperationStatus.SUCCEEDED) {
+            return Optional.of(task);
+        }
+        if (task.status() != OperationStatus.REQUIRES_REVIEW || task.step() != OperationStep.REMOTE_EXECUTING) {
+            return Optional.empty();
+        }
+        if (!gateway.isVmStopped(target.vmName())) {
+            return Optional.of(task);
+        }
+        OperationE completed = task.confirmReviewedDestroy(LocalDateTime.now());
+        try {
+            vms.completeDestroy(target.vmId(), target.startHolder(), task, completed);
+        } catch (ConcurrentModificationException conflict) {
+            // A concurrent review may already have committed this confirmation.
+            OperationE current = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
+            if (current.status() == OperationStatus.SUCCEEDED) {
+                return Optional.of(current);
+            }
+            throw conflict;
+        }
+        return Optional.of(completed);
     }
 
     private OperationE destroy(int vmId, String vmName, String startHolder, OperationE executing) {

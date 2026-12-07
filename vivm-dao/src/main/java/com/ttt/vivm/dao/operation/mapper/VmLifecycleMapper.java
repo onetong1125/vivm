@@ -1,5 +1,6 @@
 package com.ttt.vivm.dao.operation.mapper;
 
+import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.DestroyTarget;
 import java.util.Optional;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Param;
@@ -9,6 +10,16 @@ import org.apache.ibatis.annotations.Update;
 public interface VmLifecycleMapper {
     @Select("SELECT vm_id FROM vm WHERE vm_name = #{name}")
     Optional<Integer> findVmId(@Param("name") String name);
+
+    @Select("""
+            SELECT v.vm_id AS vmId, v.vm_name AS vmName, ip.pool_id AS poolId, t.command_snapshot AS startHolder
+            FROM operation_task t
+            JOIN vm v ON v.vm_id = CAST(t.resource_id AS SIGNED)
+            JOIN img_vm iv ON iv.vm_id = v.vm_id
+            JOIN img_pool ip ON ip.img_id = iv.img_id
+            WHERE t.id = #{id} AND t.actor_id = #{actorId} AND t.operation_type = 'DESTROY_VM'
+            """)
+    Optional<DestroyTarget> findDestroyTarget(@Param("id") String operationId, @Param("actorId") int actorId);
 
     @Update("UPDATE vm SET vm_status = 1, vm_vnc = #{vnc} WHERE vm_id = #{id}")
     int markRunning(@Param("id") int id, @Param("vnc") String vnc);

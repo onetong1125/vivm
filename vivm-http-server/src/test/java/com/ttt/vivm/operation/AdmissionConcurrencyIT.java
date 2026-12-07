@@ -661,6 +661,110 @@ class AdmissionConcurrencyIT {
     }
 
     @Test
+    void manualReviewChecksCurrentPermissionAndKeepsUnknownOrActiveVmReserved() throws Exception {
+        seedTree(2100);
+        bindVm(210, 2102);
+        String name = "vm-210";
+        startRunningVm(210);
+        String id = pendingDestroy(210);
+
+        jdbc.update("INSERT INTO user_vm (user_id, vm_id) VALUES (8, 210)");
+        jdbc.update("DELETE FROM user_vm WHERE user_id=7 AND vm_id=210");
+        for (int actorId : List.of(7, 8)) {
+            mvc.perform(post("/api/operations/{id}/review-destroy", id).with(user(actor(actorId))).with(csrf()))
+                    .andExpect(status().isNotFound());
+        }
+        verify(gateway, never()).isVmStopped(name);
+        jdbc.update("INSERT INTO user_vm (user_id, vm_id) VALUES (7, 210)");
+        when(gateway.isVmStopped(name)).thenThrow(new ExternalOperationException(
+                "QUERY_VM_STATE", ExternalOperationException.Outcome.UNKNOWN, "connection lost")).thenReturn(false);
+
+        var review = post("/api/operations/{id}/review-destroy", id).with(user(actor(7))).with(csrf());
+        mvc.perform(review).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.message").value("Unable to confirm VM state"));
+        mvc.perform(review).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"))
+                .andExpect(jsonPath("$.message").value("VM still active"));
+        assertThat(vmAppService.startVm(7, name)).isEmpty();
+        assertThat(rows(2100)).containsExactly("2100:READ", "2101:READ", "2102:WRITE");
+        verify(gateway).forceStopVm(name);
+    }
+
+    @Test
+    void concurrentReviewsCompleteOnceAndReplayAfterRestartKeepsNewOccupancy() throws Exception {
+        seedTree(2110);
+        bindVm(211, 2112);
+        String name = "vm-211";
+        startRunningVm(211);
+        String id = pendingDestroy(211);
+        long initialVersion = operations.findById(id).orElseThrow().version();
+        CyclicBarrier bothReadPending = new CyclicBarrier(2);
+        when(gateway.isVmStopped(name)).thenAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            bothReadPending.await(5, TimeUnit.SECONDS);
+            return true;
+        });
+
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> vmAppService.reviewDestroy(7, id).orElseThrow());
+            var second = workers.submit(() -> vmAppService.reviewDestroy(7, id).orElseThrow());
+            for (var result : List.of(first, second)) {
+                OperationE completed = result.get(10, TimeUnit.SECONDS);
+                assertThat(completed.status()).isEqualTo(OperationStatus.SUCCEEDED);
+                assertThat(completed.version()).isEqualTo(initialVersion + 1);
+                assertThat(completed.finishedAt()).isNotNull();
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        assertThat(rows(2110)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vm WHERE vm_id=211 AND vm_status=0 AND vm_vnc IS NULL",
+                Integer.class)).isOne();
+        String newHolder = vmAppService.startVm(7, name).orElseThrow().id();
+        mvc.perform(post("/api/operations/{id}/review-destroy", id).with(user(actor(7))).with(csrf()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SUCCEEDED"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM image_occupancy WHERE vm_id=211 AND holder_id=?",
+                Integer.class, newHolder)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=211", Integer.class)).isOne();
+        verify(gateway, org.mockito.Mockito.times(2)).isVmStopped(name);
+        verify(gateway).forceStopVm(name);
+    }
+
+    @Test
+    void reviewTransactionRollsBackWhenStopCannotBeRecorded() throws Exception {
+        seedTree(2120);
+        bindVm(212, 2122);
+        startRunningVm(212);
+        String id = pendingDestroy(212);
+        when(gateway.isVmStopped("vm-212")).thenReturn(true);
+        // Fail the last write to verify that the task, VM and occupancy updates roll back together.
+        jdbc.execute("""
+                CREATE TRIGGER reject_review_release BEFORE DELETE ON pool_admission FOR EACH ROW
+                BEGIN IF OLD.pool_id = 2120 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test rollback'; END IF; END
+                """);
+        try {
+            assertThatThrownBy(() -> vmAppService.reviewDestroy(7, id))
+                    .isInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThat(operations.findById(id).orElseThrow().status()).isEqualTo(OperationStatus.REQUIRES_REVIEW);
+            assertThat(jdbc.queryForObject("SELECT vm_status FROM vm WHERE vm_id=212", Integer.class)).isOne();
+            assertThat(rows(2120)).hasSize(3);
+            assertThat(admissions.tryAdmit(2120, newOperation())).isFalse();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_review_release");
+        }
+        assertThat(vmAppService.reviewDestroy(7, id).orElseThrow().status()).isEqualTo(OperationStatus.SUCCEEDED);
+    }
+
+    private String pendingDestroy(int vmId) throws Exception {
+        String name = "vm-" + vmId;
+        when(gateway.forceStopVm(name)).thenThrow(new ExternalOperationException(
+                "FORCE_STOP_VM", ExternalOperationException.Outcome.UNKNOWN, "stop response lost"));
+        var response = mvc.perform(post("/api/vms/{name}/destroy", name).with(user(actor(7))).with(csrf()))
+                .andExpect(status().isInternalServerError()).andReturn().getResponse();
+        return JsonPath.read(response.getContentAsString(), "$.operationId");
+    }
+
+    @Test
     void httpFailedStartReturnsQueryableOperation() throws Exception {
         seedTree(1150);
         bindVm(77, 1152);

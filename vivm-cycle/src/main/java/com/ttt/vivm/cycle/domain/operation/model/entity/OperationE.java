@@ -73,6 +73,15 @@ public record OperationE(
         createdAt, startedAt, finishedAt, version + 1);
   }
 
+  public OperationE confirmReviewedDestroy(LocalDateTime completedAt) {
+    if (operationType != OperationType.DESTROY_VM || status != OperationStatus.REQUIRES_REVIEW
+        || step != OperationStep.REMOTE_EXECUTING) {
+      throw new IllegalStateException("Cannot confirm destroy " + id + " from " + status + "/" + step);
+    }
+    return new OperationE(id, actorId, operationType, OperationStatus.SUCCEEDED, OperationStep.METADATA_UPDATING,
+        createdAt, startedAt, completedAt, version + 1);
+  }
+
   public OperationE failRemoteExecution(LocalDateTime failedAt) {
     if (status != OperationStatus.RUNNING || step != OperationStep.REMOTE_EXECUTING) {
       throw new IllegalStateException("Cannot fail remote operation " + id + " from " + status + "/" + step);

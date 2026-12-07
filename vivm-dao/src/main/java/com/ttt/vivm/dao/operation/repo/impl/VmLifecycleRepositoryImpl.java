@@ -6,6 +6,7 @@ import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
 import com.ttt.vivm.cycle.domain.resource.image.repo.ImageOccupancyRepository;
 import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository;
 import com.ttt.vivm.dao.operation.mapper.VmLifecycleMapper;
+import com.ttt.vivm.dao.operation.mapper.VmPermissionMapper;
 import java.util.Optional;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.stereotype.Repository;
@@ -17,10 +18,20 @@ public class VmLifecycleRepositoryImpl implements VmLifecycleRepository {
     private final OperationRepository operations;
     private final ImageOccupancyRepository occupancy;
 
-    public VmLifecycleRepositoryImpl(VmLifecycleMapper mapper, OperationRepository operations, ImageOccupancyRepository occupancy) {
+    private final VmPermissionMapper permissions;
+
+    public VmLifecycleRepositoryImpl(VmLifecycleMapper mapper, OperationRepository operations,
+                                     ImageOccupancyRepository occupancy, VmPermissionMapper permissions) {
+        this.permissions = permissions;
         this.mapper = mapper;
         this.operations = operations;
         this.occupancy = occupancy;
+    }
+
+    @Override
+    public Optional<DestroyTarget> findAuthorizedDestroyTarget(String operationId, int actorId) {
+        return mapper.findDestroyTarget(operationId, actorId).filter(target ->
+                permissions.canOperateVm(actorId, target.vmId(), target.poolId(), OperationType.DESTROY_VM));
     }
 
     @Override
