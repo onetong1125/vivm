@@ -156,15 +156,22 @@ R4 先使用每池短数据库事务序列化准入判定，记录池级活动�
 
 ### R4：最小操作记录与原子准入
 
-新增 operation 模块、池准入持久化、image_occupancy；修改所有冲突写入口，避免新旧路径绕过准入。
+验收基线为 `941bd6f`。模板 VM 创建、克隆 VM 创建、启动和强制断电已接入操作记录与准入。全量写入口的切换条件见[冲突入口覆盖](refactoring/permission-matrix.md#冲突入口覆盖)。
 
-- [ ] 实现创建 operation_task、阶段更新、归属校验后的 `GET /api/operations/{id}`；错误与结果 DTO 统一返回 operationId。
-- [ ] 同一短事务预留名称、检查池活动操作、写操作记录；全局 VM/池名按各自范围预留，不能仅依赖按池串行避免跨池 VM 重名。
-- [ ] 实现整组读写占用的申请、按持有者释放及人工触发核对；事务失败整组撤销，远端调用期间无 DB 长事务。
-2026-12-04 确认：本次重建数据时没有运行中的 VM，镜像占用表从空表起步。取消存量 VM 占用回填。新 VM 首次启动（含创建时自动启动）仍须在远端启动前取得整条镜像链占用。
-- [ ] 新增 `OperationRepositoryIT`、`AdmissionConcurrencyIT`、`ImageOccupancyTest`，用线程同步屏障制造竞争，不靠 sleep 猜并发窗口。
+- [x] **任务记录与查询。** `GET /api/operations/{id}` 按登录用户查询自己的任务。已接入的四条命令在成功和已处理的任务执行失败响应中返回 `operationId`。准入被拒时尚未创建任务。版本条件更新防止旧请求覆盖新状态。[任务持久化测试](../vivm-http-server/src/test/java/com/ttt/vivm/operation/OperationRepositoryIT.java) · [查询权限测试](../vivm-http-server/src/test/java/com/ttt/vivm/operation/OperationQueryContractTest.java)
+- [x] **名称与池准入。** 创建模板 VM 在同一事务预留全局 VM 名和池名并记录任务，取得基础镜像后在自动启动前占用镜像链。创建克隆 VM 在已有池内检查活动操作，将 VM 名称、池预留、镜像链占用与任务一起提交。跨池同名竞争由 `concurrentCloneInAnotherPoolCannotClaimTheSameVmName` 验证。[准入实现](../vivm-dao/src/main/java/com/ttt/vivm/dao/operation/repo/impl/PoolAdmissionRepositoryImpl.java)
+- [x] **镜像占用与核对。** 运行中的 VM 独占目标镜像写权限，共享全部祖先的读权限。启动核对确认运行并取得 VNC 后释放池预留，保留镜像占用。断电核对确认停止后按原启动持有者释放占用。无法确认时继续待核对。核对只查询远端状态，显式重试断电按原任务版本执行。[启动与断电用例](../vivm-cycle/src/main/java/com/ttt/vivm/cycle/application/impl/VmAppServiceImpl.java)
+- [x] **并发与事务回滚。** 已验证同镜像双启动只准入一个、祖先与后代双向读写互斥、兄弟共享祖先、停止一台保留另一台的读占用。模板和克隆 VM 的远端创建均在事务外执行。最后一步释放预留失败时，本次 VM 和关联记录回滚，原任务和对应预留可供核对。见 `lastCreationWriteRollsBackVmAndLinksButKeepsOriginalReservation`。[占用规则测试](../vivm-cycle/src/test/java/com/ttt/vivm/cycle/domain/resource/image/service/ImageOccupancyTest.java) · [MySQL 准入与 HTTP 集成测试](../vivm-http-server/src/test/java/com/ttt/vivm/operation/AdmissionConcurrencyIT.java)
 
-通过标准：同镜像双启动只准入一个；父写阻止后代、后代读阻止父写；兄弟 READ 共享；停止一个不释放另一个；未知状态保留待核对。当前同步执行，不声称已完成异步任务中心。
+本次在该基线上运行全部 Maven 单测和集成测试，共 124 项通过，其中 `AdmissionConcurrencyIT` 62 项。准入测试使用本机 MySQL 和模拟虚拟化网关，真实 libvirt 联调仍待验证。
+
+**仍有缺口**
+
+- [ ] 创建任务结果未知或留下部分产物时，可按编号查询 `REQUIRES_REVIEW`。现有手动核对入口只处理已有 VM 的启动与强制断电。创建核对需要能识别原任务的外部产物和预留；创建执行中断后的恢复仍待实现。见 [VmService](../vivm-http-server/src/main/java/com/ttt/vivm/service/VmService.java) 与[任务接口](../vivm-http-server/src/main/java/com/ttt/vivm/controller/OperationController.java)。
+- [ ] 统一任务响应。当前 VM 命令使用 Map，任务查询使用 `OperationViewDTO`。已有任务的核对或重试请求因阶段或版本冲突返回 409 时，响应体仅含提示，原任务编号在请求路径中。
+- [ ] 完成其余写入口的准入迁移。镜像克隆与删除、VM 重启与删除、用户删除和池版本操作仍有旧写入口。各入口的迁移批次及生产切换条件见[权限矩阵](refactoring/permission-matrix.md#冲突入口覆盖)。
+
+空库重建沿用 2026-12-04 决定：切换时没有运行中的 VM，镜像占用表从空表起步。首次启动及创建时自动启动均在远端启动前取得镜像链占用。
 
 ### R5：克隆/删除镜像纵向迁移
 
@@ -245,7 +252,7 @@ R4 先使用每池短数据库事务序列化准入判定，记录池级活动�
 
 1. 保留测试夹具与旧 schema 清单作为兼容参考；不迁移 `vivm_db` 数据，目标环境从空库重建项目数据。
 2. 过渡阶段扩展列/表；持久化迁移以模块完整写入集合为边界，禁止 JPA 与 MyBatis 在同一事务内隐式混写。
-3. 开发可分批，生产切换必须在维护窗口停止旧写入并核对在途操作，建立已有运行资源占用；切换期间不允许旧版本继续写新状态。
+3. 开发可分批，生产切换必须在维护窗口停止旧写入并核对在途操作，本次空库重建按无运行 VM 的前提初始化占用表。切换期间停止旧版本写入。
 4. 校验新路径后收紧约束；旧关联表只保留到对应 JPA 路径迁移完成，不为可舍弃数据增加冲突修复逻辑。
 5. 回退应用前检查 schema 兼容、在途操作和外部状态；旧版本不认识新占用/生命周期时不能直接恢复其写权限。
 6. R9 通过后再单独移除旧关系；外部文件、虚拟机变更不能用数据库回滚冒充恢复。

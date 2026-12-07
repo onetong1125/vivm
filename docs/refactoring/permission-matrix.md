@@ -25,7 +25,9 @@
 - `user_vm` 中有该用户与目标 VM 的关联。
 - `pool_permission` 中有该用户在目标镜像所属池的对应操作授权。启动使用 `START_VM`，强制停止使用 `DESTROY_VM`。应用管理员角色本身不授予这两项权限。
 
-任务归属实际发起人。此处描述应用服务的准入规则；现有 HTTP 启停路由仍由旧服务处理，切换时需验证会话身份和 CSRF。
+截至 `941bd6f`，`POST /api/vms/{vmName}/start` 和 `POST /api/vms/{vmName}/destroy` 从会话取得发起人，由 `VmAppService` 执行准入。无权操作和 VM 不存在均返回 404。旧 `shutdown` 路由已移除，正常关机待 R6 接入。[VM 接口](../../vivm-http-server/src/main/java/com/ttt/vivm/controller/VMController.java)
+
+`GET /api/operations/{id}` 只允许原发起人查询。该任务下的 `POST review-start`、`review-destroy` 和 `retry-destroy` 还会重新检查当前启动或强制断电权限，权限通过后才调用网关。HTTP 回归通过带会话主体和 CSRF 令牌的请求验证授权、冲突和按编号查询；`httpStartHidesUnavailableVmEvenWhenCallerSuppliesOwnerId` 验证传入他人的 actorId 无法绕过授权。[任务接口](../../vivm-http-server/src/main/java/com/ttt/vivm/controller/OperationController.java) · [HTTP 与准入测试](../../vivm-http-server/src/test/java/com/ttt/vivm/operation/AdmissionConcurrencyIT.java)
 
 ## 已确认领域不变量
 
@@ -40,16 +42,17 @@
 
 ## 冲突入口覆盖
 
-| 入口组 | 需要协调的资源 |
-| --- | --- |
-| createModel | 新池/VM 名称预留、基础镜像、目标写占用 |
-| createClone（镜像） | 池结构变更、父及祖先读准入、目标名称 |
-| createClone（VM）、start | VM 操作权、目标 WRITE、全部祖先 READ |
-| shutdown、destroy、restart、delete VM | 同 VM 操作互斥，远端停止确认与按持有者释放 |
-| deleteImage | 当前及后代关系、VM 引用、读写占用、池操作 |
-| createBackup | 池结构成员稳定；允许 VM 不停机，不宣称一致快照 |
-| restoreBackup | 池独占恢复、全部受影响镜像/VM；运行或未知占用阻止恢复 |
-| deleteUser | 账户关闭准入、在途资源创建、所属 VM/私有镜像、涉及的池 |
+| 写入口 | 已接入或仍需协调的资源 | 当前状态及批次 |
+| --- | --- | --- |
+| 创建模板 VM | VM 名、池名，基础镜像占用 | R4 已接入创建准入及本地原子提交；创建权限和外部产物记录留 R6 |
+| 创建克隆 VM | VM 名、现有池、目标 WRITE 和祖先 READ | R4 已接入创建准入及本地原子提交；创建对象授权留 R6 |
+| 启动、强制断电 | 对应 VM 操作权、池预留、本轮镜像占用 | R4 已接入，支持按原任务核对；强制断电支持显式重试 |
+| 正常关机、重启、删除 VM | 同 VM 操作互斥、停机确认、按持有者释放 | 正常关机待 R6 实现；重启和删除仍走旧服务，待 R6 接入 |
+| 克隆镜像、删除镜像 | 父链、池结构和目标名称；删除时核对后代、VM 引用及占用 | 旧写入口，待 R5 接入 |
+| 删除用户 | 账户关闭、在途操作、所属 VM 与私有镜像、涉及的池 | 资源处置和并发协调待 R7 接入 |
+| 创建备份、恢复池 | 备份时稳定池成员；恢复前检查运行或未知占用并独占池 | 旧写入口，池操作授权留 R7，版本读写与准入留 R8 |
+
+生产切换前须完成以上冲突写入口的准入接入并停用可绕过准入的旧路径。SSH 管理员在应用外执行的操作仍属于旁路。
 
 ## 局部未确定项（不是新增需求）
 
