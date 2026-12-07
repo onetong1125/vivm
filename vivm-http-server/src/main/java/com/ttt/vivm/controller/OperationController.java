@@ -7,6 +7,7 @@ import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import com.ttt.vivm.dto.OperationViewDTO;
 import com.ttt.vivm.model.User;
 import org.springframework.http.ResponseEntity;
@@ -36,12 +37,28 @@ public class OperationController {
                 return ResponseEntity.status(409).body(Map.of("message", "Operation is not awaiting destroy review"));
             }
             var task = result.get();
-            return ResponseEntity.ok(Map.of("operationId", id, "status", task.status(),
+            return ResponseEntity.ok(Map.of("operationId", id, "status", task.status(), "version", task.version(),
                     "message", task.status() == OperationStatus.SUCCEEDED ? "VM stop confirmed" : "VM still active"));
         } catch (NoSuchElementException unavailable) {
             return ResponseEntity.notFound().build();
         } catch (ExternalOperationException unavailable) {
             return ResponseEntity.status(503).body(Map.of("operationId", id, "message", "Unable to confirm VM state"));
+        }
+    }
+
+    @PostMapping("/{id}/retry-destroy")
+    public ResponseEntity<?> retryDestroy(@PathVariable String id, @RequestParam long version,
+                                         @AuthenticationPrincipal User actor) {
+        try {
+            var result = vms.retryDestroy(actor.getUserId(), id, version);
+            if (result.isEmpty()) {
+                return ResponseEntity.status(409).body(Map.of("message", "Refresh operation before retrying"));
+            }
+            return ResponseEntity.ok(new OperationViewDTO(result.get()));
+        } catch (NoSuchElementException unavailable) {
+            return ResponseEntity.notFound().build();
+        } catch (VmAppService.VmOperationFailure failure) {
+            return ResponseEntity.status(503).body(new OperationViewDTO(failure.operation()));
         }
     }
 

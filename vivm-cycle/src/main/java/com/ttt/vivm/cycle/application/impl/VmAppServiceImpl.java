@@ -3,7 +3,6 @@ package com.ttt.vivm.cycle.application.impl;
 import com.ttt.vivm.cycle.application.VmAppService;
 import com.ttt.vivm.cycle.domain.operation.model.entity.OperationE;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationType;
-import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStep;
 import com.ttt.vivm.cycle.domain.operation.model.valueobj.OperationStatus;
 import com.ttt.vivm.cycle.domain.resource.machine.repo.VmLifecycleRepository.DestroyTarget;
 import com.ttt.vivm.cycle.domain.operation.repo.OperationRepository;
@@ -74,19 +73,18 @@ public class VmAppServiceImpl implements VmAppService {
 
     @Override
     public Optional<OperationE> reviewDestroy(int actorId, String operationId) {
-        DestroyTarget target = vms.findAuthorizedDestroyTarget(operationId, actorId)
-                .orElseThrow(() -> new NoSuchElementException("Operation unavailable"));
+        DestroyTarget target = authorizedDestroyTarget(actorId, operationId);
         OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
         if (task.status() == OperationStatus.SUCCEEDED) {
             return Optional.of(task);
         }
-        if (task.status() != OperationStatus.REQUIRES_REVIEW || task.step() != OperationStep.REMOTE_EXECUTING) {
+        if (!task.awaitsDestroyReview()) {
             return Optional.empty();
         }
         if (!gateway.isVmStopped(target.vmName())) {
             return Optional.of(task);
         }
-        OperationE completed = task.confirmReviewedDestroy(LocalDateTime.now());
+        OperationE completed = task.confirmDestroyStopped(LocalDateTime.now());
         try {
             vms.completeDestroy(target.vmId(), target.startHolder(), task, completed);
         } catch (ConcurrentModificationException conflict) {
@@ -95,9 +93,39 @@ public class VmAppServiceImpl implements VmAppService {
             if (current.status() == OperationStatus.SUCCEEDED) {
                 return Optional.of(current);
             }
-            throw conflict;
+            return Optional.empty();
         }
         return Optional.of(completed);
+    }
+
+    @Override
+    public Optional<OperationE> retryDestroy(int actorId, String operationId, long expectedVersion) {
+        DestroyTarget target = authorizedDestroyTarget(actorId, operationId);
+        OperationE task = operations.findByIdAndActorId(operationId, actorId).orElseThrow();
+        if (task.version() != expectedVersion || !task.awaitsDestroyReview()) {
+            return Optional.empty();
+        }
+        OperationE attempt = task.beginDestroyRetry();
+        if (!operations.tryUpdate(task, attempt)) {
+            return Optional.empty();
+        }
+
+        try {
+            if (!gateway.isVmStopped(target.vmName()) && !gateway.forceStopVm(target.vmName())) {
+                throw review(attempt, new IllegalStateException("VM is still active after forced stop"));
+            }
+            OperationE completed = attempt.confirmDestroyStopped(LocalDateTime.now());
+            vms.completeDestroy(target.vmId(), target.startHolder(), attempt, completed);
+            return Optional.of(completed);
+        } catch (ExternalOperationException | DataAccessException | TransactionException error) {
+            // Even a rejected retry cannot settle the original unconfirmed stop.
+            throw review(attempt, error);
+        }
+    }
+
+    private DestroyTarget authorizedDestroyTarget(int actorId, String operationId) {
+        return vms.findAuthorizedDestroyTarget(operationId, actorId)
+                .orElseThrow(() -> new NoSuchElementException("Operation unavailable"));
     }
 
     private OperationE destroy(int vmId, String vmName, String startHolder, OperationE executing) {

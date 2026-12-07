@@ -73,9 +73,22 @@ public record OperationE(
         createdAt, startedAt, finishedAt, version + 1);
   }
 
-  public OperationE confirmReviewedDestroy(LocalDateTime completedAt) {
-    if (operationType != OperationType.DESTROY_VM || status != OperationStatus.REQUIRES_REVIEW
-        || step != OperationStep.REMOTE_EXECUTING) {
+  public boolean awaitsDestroyReview() {
+    return operationType == OperationType.DESTROY_VM && status == OperationStatus.REQUIRES_REVIEW
+        && step == OperationStep.REMOTE_EXECUTING;
+  }
+
+  public OperationE beginDestroyRetry() {
+    if (!awaitsDestroyReview()) {
+      throw new IllegalStateException("Cannot retry destroy " + id + " from " + status + "/" + step);
+    }
+    return new OperationE(id, actorId, operationType, OperationStatus.RUNNING, step,
+        createdAt, startedAt, null, version + 1);
+  }
+
+  public OperationE confirmDestroyStopped(LocalDateTime completedAt) {
+    if (operationType != OperationType.DESTROY_VM || step != OperationStep.REMOTE_EXECUTING
+        || (status != OperationStatus.RUNNING && status != OperationStatus.REQUIRES_REVIEW)) {
       throw new IllegalStateException("Cannot confirm destroy " + id + " from " + status + "/" + step);
     }
     return new OperationE(id, actorId, operationType, OperationStatus.SUCCEEDED, OperationStep.METADATA_UPDATING,

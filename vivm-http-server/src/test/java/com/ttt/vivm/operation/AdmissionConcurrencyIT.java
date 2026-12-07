@@ -755,6 +755,103 @@ class AdmissionConcurrencyIT {
         assertThat(vmAppService.reviewDestroy(7, id).orElseThrow().status()).isEqualTo(OperationStatus.SUCCEEDED);
     }
 
+    @Test
+    void oneExplicitRetryOwnsTheOriginalReservationUntilStopIsConfirmed() throws Exception {
+        seedTree(2200);
+        bindVm(220, 2202);
+        String name = "vm-220";
+        startRunningVm(220);
+        String id = pendingDestroy(220);
+        var observed = mvc.perform(post("/api/operations/{id}/review-destroy", id).with(user(actor(7))).with(csrf()))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        Number version = JsonPath.read(observed.getContentAsString(), "$.version");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            entered.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            return true;
+        }).when(gateway).forceStopVm(name);
+
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            var first = worker.submit(() -> vmAppService.retryDestroy(7, id, version.longValue()).orElseThrow());
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            mvc.perform(post("/api/operations/{id}/retry-destroy", id).param("version", version.toString())
+                    .with(user(actor(7))).with(csrf())).andExpect(status().isConflict());
+            assertThat(vmAppService.reviewDestroy(7, id)).isEmpty();
+            assertThat(admissions.tryAdmit(2200, newOperation())).isFalse();
+            assertThat(rows(2200)).hasSize(3);
+            release.countDown();
+            OperationE completed = first.get(10, TimeUnit.SECONDS);
+            assertThat(completed.id()).isEqualTo(id);
+            assertThat(completed.status()).isEqualTo(OperationStatus.SUCCEEDED);
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+        }
+        assertThat(rows(2200)).isEmpty();
+        startRunningVm(220);
+        assertThat(vmAppService.retryDestroy(7, id, version.longValue())).isEmpty();
+        assertThat(rows(2200)).hasSize(3);
+        verify(gateway, org.mockito.Mockito.times(2)).forceStopVm(name);
+    }
+
+    @Test
+    void retryRequiresCurrentPermissionAndSkipsDestroyWhenAlreadyStopped() throws Exception {
+        seedTree(2210);
+        bindVm(221, 2212);
+        startRunningVm(221);
+        String id = pendingDestroy(221);
+        String version = Long.toString(operations.findById(id).orElseThrow().version());
+        jdbc.update("INSERT INTO user_vm (user_id, vm_id) VALUES (8, 221)");
+        jdbc.update("DELETE FROM user_vm WHERE user_id=7 AND vm_id=221");
+        for (int actorId : List.of(7, 8)) {
+            mvc.perform(post("/api/operations/{id}/retry-destroy", id).param("version", version)
+                    .with(user(actor(actorId))).with(csrf())).andExpect(status().isNotFound());
+        }
+        verify(gateway, never()).isVmStopped("vm-221");
+        jdbc.update("INSERT INTO user_vm (user_id, vm_id) VALUES (7, 221)");
+        when(gateway.isVmStopped("vm-221")).thenReturn(true);
+        mvc.perform(post("/api/operations/{id}/retry-destroy", id).param("version", version)
+                .with(user(actor(7))).with(csrf())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.operationId").value(id)).andExpect(jsonPath("$.status").value("SUCCEEDED"));
+        verify(gateway).forceStopVm("vm-221");
+        assertThat(rows(2210)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"query-failed", "unknown", "rejected", "active"})
+    void unsuccessfulRetryPreservesOriginalUncertaintyAndRejectsReplayedRequest(String outcome) throws Exception {
+        int vm = 222 + List.of("query-failed", "unknown", "rejected", "active").indexOf(outcome);
+        int root = vm * 10;
+        String name = "vm-" + vm;
+        seedTree(root);
+        bindVm(vm, root + 2);
+        startRunningVm(vm);
+        String id = pendingDestroy(vm);
+        long version = operations.findById(id).orElseThrow().version();
+        if (outcome.equals("query-failed")) {
+            when(gateway.isVmStopped(name)).thenThrow(new ExternalOperationException(
+                    "QUERY_VM_STATE", ExternalOperationException.Outcome.UNKNOWN, "query unavailable"));
+        } else if (outcome.equals("active")) {
+            org.mockito.Mockito.doReturn(false).when(gateway).forceStopVm(name);
+        } else {
+            var failure = outcome.equals("unknown") ? ExternalOperationException.Outcome.UNKNOWN
+                    : ExternalOperationException.Outcome.FAILED;
+            doThrow(new ExternalOperationException("FORCE_STOP_VM", failure, outcome)).when(gateway).forceStopVm(name);
+        }
+        var request = post("/api/operations/{id}/retry-destroy", id).param("version", Long.toString(version))
+                .with(user(actor(7))).with(csrf());
+        mvc.perform(request).andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value("REQUIRES_REVIEW"));
+        mvc.perform(request).andExpect(status().isConflict());
+        verify(gateway, org.mockito.Mockito.times(outcome.equals("query-failed") ? 1 : 2)).forceStopVm(name);
+        assertThat(rows(root)).hasSize(3);
+        assertThat(admissions.tryAdmit(root, newOperation())).isFalse();
+    }
+
     private String pendingDestroy(int vmId) throws Exception {
         String name = "vm-" + vmId;
         when(gateway.forceStopVm(name)).thenThrow(new ExternalOperationException(
